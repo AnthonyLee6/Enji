@@ -6,11 +6,11 @@ on:
       runner:
         description: "GitHub macOS runner label"
         required: false
-        default: "macos-26"
+        default: "macos-26-intel"
         type: choice
         options:
-          - macos-26
           - macos-26-intel
+          - macos-26
 
 permissions:
   contents: read
@@ -21,18 +21,18 @@ env:
 jobs:
   package-watchos:
     name: Apple Watch (watchOS)
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: watchos-urlsession
+          key: watchos-urlsession-device
           workspaces: . -> target
           cache-on-failure: true
 
-      - name: Apple Watch targets
-        run: rustup target add aarch64-apple-watchos aarch64-apple-watchos-sim x86_64-apple-watchos-sim
+      - name: Apple Watch device target
+        run: rustup target add aarch64-apple-watchos
 
       - name: Bern rev
         id: bern_rev
@@ -46,14 +46,85 @@ jobs:
         id: bern-cache
         with:
           path: ~/.cargo/bin/bern
-          key: bern-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.bern_rev.outputs.rev }}
+          key: bern-cli-device-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.bern_rev.outputs.rev }}
 
-      - name: Bern CLI
+      - name: Bern CLI (device-only watchOS patch)
         if: steps.bern-cache.outputs.cache-hit != 'true'
         shell: bash
-        run: cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "${{ steps.bern_rev.outputs.rev }}" bern-cli
+        run: |
+          set -euo pipefail
+          rev="${{ steps.bern_rev.outputs.rev }}"
+          tmp=$(mktemp -d)
+          git init "$tmp"
+          git -C "$tmp" remote add origin https://github.com/AimesSoft/Bern.git
+          git -C "$tmp" fetch --depth 1 origin "$rev"
+          git -C "$tmp" checkout FETCH_HEAD
+          python3 - "$tmp" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+
+          # 1. Check real watchOS device target instead of Tier-3 x86_64-apple-watchos-sim.
+          doc = root / "crates/bern-cli/src/doctor.rs"
+          txt = doc.read_text()
+          old1 = 'format!("x86_64-apple-{os}-sim")'
+          old2 = 'format!("aarch64-apple-{os}-sim")'
+          assert txt.count(old1) == 1, "expected x86_64 watchos-sim check"
+          assert txt.count(old2) == 1, "expected aarch64 watchos-sim check"
+          txt = txt.replace(old1, 'format!("aarch64-apple-{os}")', 1)
+          txt = txt.replace(old2, 'format!("aarch64-apple-{os}")', 1)
+          doc.write_text(txt)
+
+          # 2. When BERN_WATCHOS_DEVICE_ONLY=1, skip throwaway simulator build in plan()
+          #    and only stage app resources so package() builds arm64-apple-watchos directly.
+          w = root / "crates/bern-backend-swiftui/src/watchos.rs"
+          wtxt = w.read_text()
+          needle = (
+              '        let mut steps = vec![\n'
+              '            BuildStep::Run {\n'
+              '                description: "Build the Rust engine and bridge for the Apple Watch simulator"'
+          )
+          assert wtxt.count(needle) == 1, "expected unique simulator build step in watchos.rs"
+          inject = '''        if std::env::var_os("BERN_WATCHOS_DEVICE_ONLY").is_some() {
+              return Ok(BuildPlan {
+                  steps: vec![
+                      BuildStep::CreateDir {
+                          path: bundle.clone(),
+                      },
+                      BuildStep::Mirror {
+                          dir: bundle.clone(),
+                          files: app
+                              .resources
+                              .iter()
+                              .map(|resource| {
+                                  (
+                                      bern_target_api::svg::resource_path(context, &resource.name),
+                                      PathBuf::from(&resource.name),
+                                  )
+                              })
+                              .collect(),
+                          keep: resources::localization_files(app)
+                              .into_iter()
+                              .map(|(path, _)| path)
+                              .chain([PathBuf::from("Info.plist")])
+                              .collect(),
+                      },
+                  ],
+                  notes: Vec::new(),
+                  run: None,
+                  products: vec![bundle],
+              });
+          }
+          '''
+          wtxt = wtxt.replace(needle, inject + needle, 1)
+          w.write_text(wtxt)
+          print("Patched Bern CLI cleanly for device-only watchOS packaging.")
+          PY
+          cargo install --locked --force --path "$tmp/crates/bern-cli"
+          rm -rf "$tmp"
 
       - name: Package watchOS IPA
+        env:
+          BERN_WATCHOS_DEVICE_ONLY: "1"
         run: bern package --target watchos
 
       - name: Inject ATS into Watch Info.plist
