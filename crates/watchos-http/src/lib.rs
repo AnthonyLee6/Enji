@@ -208,7 +208,7 @@ mod imp {
                 NSDictionary::from_slices(&key_refs, &val_refs);
             let parsed =
                 NSHTTPCookie::cookiesWithResponseHeaderFields_forURL(&typed_dict, &url_for_cookies);
-            for cookie in parsed.iter() {
+            for cookie in parsed.to_vec() {
                 set_cookies.push(format!("{}={}", cookie.name(), cookie.value()));
             }
         }

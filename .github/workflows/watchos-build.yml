@@ -32,7 +32,9 @@ jobs:
           cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "$rev" bern-cli
 
       - name: Check watchOS target
-        run: bern check --target watchos
+        run: |
+          cargo check --target aarch64-apple-watchos -p watchos-http -p ncm-api-rs -p enji-core
+          bern check --target watchos
 
       - name: Package watchOS IPA
         run: bern package --target watchos
