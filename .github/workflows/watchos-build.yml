@@ -29,21 +29,29 @@ jobs:
         with:
           key: watchos-urlsession
           workspaces: . -> target
+          cache-on-failure: true
 
       - name: Apple Watch targets
-        run: rustup target add aarch64-apple-watchos aarch64-apple-watchos-sim
+        run: rustup target add aarch64-apple-watchos aarch64-apple-watchos-sim x86_64-apple-watchos-sim
 
-      - name: Bern CLI
+      - name: Bern rev
+        id: bern_rev
         shell: bash
         run: |
           rev=$(sed -n '/^bern = /s/.*rev = "\([^"]*\)".*/\1/p' Cargo.toml)
           test -n "$rev"
-          cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "$rev" bern-cli
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
-      - name: Check watchOS target
-        run: |
-          cargo check --target aarch64-apple-watchos -p watchos-http -p ncm-api-rs -p enji-core
-          bern check --target watchos
+      - uses: actions/cache@v4
+        id: bern-cache
+        with:
+          path: ~/.cargo/bin/bern
+          key: bern-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.bern_rev.outputs.rev }}
+
+      - name: Bern CLI
+        if: steps.bern-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "${{ steps.bern_rev.outputs.rev }}" bern-cli
 
       - name: Package watchOS IPA
         run: bern package --target watchos
