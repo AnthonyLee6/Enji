@@ -126,7 +126,7 @@ style! {
 
     Row.watch_row { padding_x: 10, padding_y: 8 }
     #[target(watchos)]
-    Row.watch_row { padding_x: 8, padding_y: 7 }
+    Row.watch_row { padding_x: 10, padding_y: 9 }
 
     // The settings' cards, and the cover's place while nothing plays.
     Stack.card {
@@ -603,15 +603,15 @@ pub fn watch_shell(
                         Row(gap: 8, align: center) {
                             Button(id: watch_mini_open, label: tr! { "zh-Hans" => "正在播放：{name}", "en" => "Now playing: {name}"; name: song.name }, variant: bare, width: fill) {
                                 Row(gap: 8, align: center) {
-                                    Image(source: song.cover, width: 26, height: 26, fit: cover, corner: 13)
-                                    Text(content: song.name, style: caption, lines: 1, font_family: app.track_font)
+                                    Image(source: song.cover, width: 30, height: 30, fit: cover, corner: 15)
+                                    Text(content: song.name, style: caption, bold: true, lines: 1, font_family: app.track_font)
                                     Spacer
                                 }
                             } => nav.page.set(Page::Playing)
                             if app.playing {
-                                IconButton(id: watch_mini_pause, icon: "pause.fill", font_size: 15, height: 32, prominence: plain, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
+                                IconButton(id: watch_mini_pause, icon: "pause.fill", font_size: 17, height: 38, prominence: plain, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
                             } else {
-                                IconButton(id: watch_mini_play, icon: "play.fill", font_size: 15, height: 32, prominence: plain, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
+                                IconButton(id: watch_mini_play, icon: "play.fill", font_size: 17, height: 38, prominence: plain, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
                             }
                         }
                     }
