@@ -6,16 +6,20 @@ use block2::RcBlock;
 use objc2::{AnyThread, rc::Retained, runtime::Bool};
 use objc2_avf_audio::{
     AVAudioEngine, AVAudioFormat, AVAudioFrameCount, AVAudioSession,
-    AVAudioSessionCategoryPlayback, AVAudioSourceNode,
+    AVAudioSessionActivationOptions, AVAudioSessionCategoryOptions,
+    AVAudioSessionCategoryPlayback, AVAudioSessionModeDefault,
+    AVAudioSessionRouteSharingPolicy, AVAudioSourceNode,
 };
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp};
+use objc2_foundation::NSError;
 use rodio::{
     Sink,
     dynamic_mixer::{DynamicMixerController, mixer},
 };
 use std::{
     ptr::{self, NonNull},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 const CHANNELS: u16 = 2;
@@ -33,15 +37,43 @@ impl Output {
         let (controller, source) = mixer::<f32>(CHANNELS, RATE);
         let mixer = Mutex::new(source);
 
-        // Activate a direct playback session so Apple Watch plays through the
-        // paired headphones or its built-in speaker without forcing a route
-        // picker sheet before the first note.
+        // Configure long-form audio playback so watchOS keeps streaming audio
+        // alive in the background (wrist down / screen off / standalone cellular)
+        // with AirPods or Ultra 3 speaker, falling back to direct playback if
+        // route activation is declined.
         unsafe {
             let session = AVAudioSession::sharedInstance();
-            if let Some(category) = AVAudioSessionCategoryPlayback {
-                let _ = session.setCategory_error(category);
+            let mut long_form_ok = false;
+            if let (Some(category), Some(mode)) =
+                (AVAudioSessionCategoryPlayback, AVAudioSessionModeDefault)
+                && session
+                    .setCategory_mode_routeSharingPolicy_options_error(
+                        category,
+                        mode,
+                        AVAudioSessionRouteSharingPolicy::LongFormAudio,
+                        AVAudioSessionCategoryOptions::empty(),
+                    )
+                    .is_ok()
+            {
+                let (tx, rx) = mpsc::channel::<bool>();
+                let tx = Arc::new(Mutex::new(Some(tx)));
+                let completion = RcBlock::new(move |activated: Bool, _err: *mut NSError| {
+                    if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = sender.send(activated.as_bool());
+                    }
+                });
+                session.activateWithOptions_completionHandler(
+                    AVAudioSessionActivationOptions::empty(),
+                    &completion,
+                );
+                long_form_ok = rx.recv_timeout(Duration::from_secs(15)).unwrap_or(false);
             }
-            let _ = session.setActive_error(true);
+            if !long_form_ok {
+                if let Some(category) = AVAudioSessionCategoryPlayback {
+                    let _ = session.setCategory_error(category);
+                }
+                let _ = session.setActive_error(true);
+            }
         }
 
         let format = unsafe {

@@ -106,19 +106,28 @@ mod imp {
         }
     }
 
-    fn make_session_config(timeout: Option<Duration>) -> Retained<NSURLSessionConfiguration> {
+    fn make_session_config(
+        timeout: Option<Duration>,
+        resource_timeout: f64,
+    ) -> Retained<NSURLSessionConfiguration> {
         let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
         config.setHTTPShouldSetCookies(false);
         config.setHTTPCookieAcceptPolicy(NSHTTPCookieAcceptPolicy::Never);
-        config.setTimeoutIntervalForRequest(timeout.map_or(30.0, |t| t.as_secs_f64().max(1.0)));
-        config.setTimeoutIntervalForResource(300.0);
+        config.setAllowsCellularAccess(true);
+        config.setAllowsExpensiveNetworkAccess(true);
+        config.setAllowsConstrainedNetworkAccess(true);
+        config.setWaitsForConnectivity(true);
+        config.setTimeoutIntervalForRequest(timeout.map_or(25.0, |t| t.as_secs_f64().max(1.0)));
+        config.setTimeoutIntervalForResource(resource_timeout);
         config
     }
 
     fn shared_session() -> &'static Retained<NSURLSession> {
         static SESSION: OnceLock<Retained<NSURLSession>> = OnceLock::new();
         SESSION.get_or_init(|| {
-            let config = make_session_config(None);
+            // Wait through Bluetooth/Wi-Fi -> standalone cellular handoff, but cap
+            // total resource wait so API calls never hang indefinitely offline.
+            let config = make_session_config(Some(Duration::from_secs(20)), 35.0);
             NSURLSession::sessionWithConfiguration(&config)
         })
     }
@@ -289,6 +298,7 @@ mod imp {
     }
 
     /// Execute an HTTP(S) request and buffer the complete response body in memory.
+    /// Retries once on transient cellular handoff drops (NSURLErrorNetworkConnectionLost / TimedOut).
     pub async fn send_buffered(
         method: &str,
         url: &str,
@@ -296,12 +306,24 @@ mod imp {
         body: Option<&[u8]>,
         timeout: Option<Duration>,
     ) -> Result<BufferedResponse, String> {
-        let (mut guard, rx) = start_buffered(method, url, headers, body, timeout)?;
-        let outcome = rx
-            .await
-            .map_err(|_| String::from("NSURLSession completion channel closed"))?;
-        guard.disarmed = true;
-        outcome
+        for attempt in 0..2 {
+            let (mut guard, rx) = start_buffered(method, url, headers, body, timeout)?;
+            let outcome = rx
+                .await
+                .map_err(|_| String::from("NSURLSession completion channel closed"))?;
+            guard.disarmed = true;
+            match outcome {
+                Ok(resp) => return Ok(resp),
+                Err(err)
+                    if attempt == 0
+                        && (err.contains("code -1005") || err.contains("code -1001")) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
     }
 
     struct StreamIvars {
@@ -427,7 +449,7 @@ mod imp {
         String,
     > {
         let req = build_request(method, url, headers, body, timeout)?;
-        let config = make_session_config(timeout);
+        let config = make_session_config(timeout.or(Some(Duration::from_secs(30))), 600.0);
 
         let (head_tx, head_rx) = oneshot::channel::<Result<ResponseHead, String>>();
         let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();

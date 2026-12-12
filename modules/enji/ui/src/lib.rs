@@ -409,57 +409,41 @@ pub fn mine_page(app: enji::Client, #[session] draft: MainDraft) -> impl View {
 }
 
 #[component]
-pub fn watch_mine_page(app: enji::Client, #[session] draft: MainDraft) -> impl View {
+pub fn watch_mine_page(app: enji::Client) -> impl View {
     ui! {
         ScrollView(restore_key: "watch_mine") {
             Column(gap: 6, variant: watch_page) {
                 Row(align: center) {
                     Spacer
-                    Text(content: tr! { "zh-Hans" => "我的", "en" => "Mine" }, style: headline, bold: true)
+                    Text(content: tr! { "zh-Hans" => "歌单", "en" => "Playlists" }, style: headline, bold: true)
                     Spacer
                 }
-                Button(id: open_local, label: tr! { "zh-Hans" => "本地音乐", "en" => "Local Music" }, variant: row, width: fill) {
-                    Row(gap: 10, variant: watch_row, align: center) {
-                        Stack(variant: tint) {
-                            Label(title: tr! { "zh-Hans" => "本地音乐", "en" => "Local Music" }, icon: "music.note", display: icon, font_size: 16)
-                        }
-                        Text(content: tr! { "zh-Hans" => "本地音乐", "en" => "Local Music" }, style: callout, lines: 1)
-                        Spacer
-                        Text(content: tr! { "zh-Hans" => "{count}", "en" => "{count}"; count: app.local_count }, style: caption, emphasis: secondary)
+                if app.login == Login::In {
+                    if let Some(liked) = app.liked_list {
+                        watch_playlist_row(app: app, list: liked)
                     }
-                } => draft.shelf.set(Shelf::Local)
-                Button(id: open_history, label: tr! { "zh-Hans" => "播放记录", "en" => "History" }, variant: row, width: fill) {
-                    Row(gap: 10, variant: watch_row, align: center) {
-                        Stack(variant: tint) {
-                            Label(title: tr! { "zh-Hans" => "播放记录", "en" => "History" }, icon: "clock.arrow.circlepath", display: icon, font_size: 16)
+                    if app.has_created {
+                        Column(padding_x: 4, padding_y: 2) {
+                            Text(content: tr! { "zh-Hans" => "创建的歌单", "en" => "Your Playlists" }, style: caption, emphasis: secondary)
                         }
-                        Text(content: tr! { "zh-Hans" => "播放记录", "en" => "History" }, style: callout, lines: 1)
-                        Spacer
+                        ForEach(items: app.created, key: id) |list| {
+                            watch_playlist_row(app: app, list: list)
+                        }
                     }
-                } => draft.shelf.set(Shelf::History)
-                if app.netease {
-                    if app.login == Login::In {
-                        if let Some(liked) = app.liked_list {
-                            watch_playlist_row(app: app, list: liked)
+                    if app.has_collected {
+                        Column(padding_x: 4, padding_y: 2) {
+                            Text(content: tr! { "zh-Hans" => "收藏的歌单", "en" => "Saved Playlists" }, style: caption, emphasis: secondary)
                         }
-                        if app.has_created {
-                            Column(padding_x: 4, padding_y: 2) {
-                                Text(content: tr! { "zh-Hans" => "创建的歌单", "en" => "Your Playlists" }, style: caption, emphasis: secondary)
-                            }
-                            ForEach(items: app.created, key: id) |list| {
-                                watch_playlist_row(app: app, list: list)
-                            }
+                        ForEach(items: app.collected, key: id) |list| {
+                            watch_playlist_row(app: app, list: list)
                         }
-                        if app.has_collected {
-                            Column(padding_x: 4, padding_y: 2) {
-                                Text(content: tr! { "zh-Hans" => "收藏的歌单", "en" => "Saved Playlists" }, style: caption, emphasis: secondary)
-                            }
-                            ForEach(items: app.collected, key: id) |list| {
-                                watch_playlist_row(app: app, list: list)
-                            }
-                        }
-                        Button(id: new_playlist_phone, label: tr! { "zh-Hans" => "新建歌单", "en" => "New Playlist" }, icon: "plus", width: fill) => app.begin_naming()
-                    } else {
+                    }
+                    Column(padding_y: 4) {
+                        Button(id: watch_refresh_playlists, label: tr! { "zh-Hans" => "刷新歌单", "en" => "Refresh" }, icon: "arrow.clockwise", width: fill) => app.refresh()
+                    }
+                } else {
+                    Column(gap: 8, padding_y: 8, align: center) {
+                        Text(content: tr! { "zh-Hans" => "登录后即可播放你的歌单", "en" => "Sign in to play your playlists" }, style: caption, emphasis: secondary)
                         Button(id: card_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, width: fill) => app.sign_in()
                     }
                 }
@@ -5674,47 +5658,21 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
     ui! {
         Form(gap: 8) {
             Text(content: tr! { "zh-Hans" => "设置", "en" => "Settings" }, style: headline, bold: true)
-            if app.netease {
-                if app.login == Login::In {
-                    Button(id: open_account, label: app.nickname, icon: "person.crop.circle", width: fill) => app.open_account()
-                } else {
-                    Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, width: fill) => app.sign_in()
-                }
+            if app.login == Login::In {
+                Button(id: open_account, label: app.nickname, icon: "person.crop.circle", width: fill) => app.open_account()
+            } else {
+                Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, width: fill) => app.sign_in()
             }
-            Switch(id: netease, label: tr! { "zh-Hans" => "网易云音乐", "en" => "NetEase Cloud Music" }, checked: app.netease, style: switch) => app.set_netease(app.netease)
-            if app.netease {
-                Switch(id: online_info, label: tr! { "zh-Hans" => "在线歌词与封面", "en" => "Online Lyrics and Covers" }, checked: app.online_info, style: switch) => app.set_online_info(app.online_info)
-                Switch(id: word_lyrics, label: tr! { "zh-Hans" => "逐字歌词", "en" => "Word-by-Word Lyrics" }, checked: app.word_lyrics, style: switch) => app.set_word_lyrics(app.word_lyrics)
-                Switch(id: heart_mode, label: tr! { "zh-Hans" => "心动模式", "en" => "Heart Mode" }, checked: app.heart_mode, style: switch) => app.set_heart_mode(app.heart_mode)
-                Switch(id: together, label: tr! { "zh-Hans" => "一起听", "en" => "Listen Together" }, checked: app.together, style: switch) => app.set_together(app.together)
-                Switch(id: comments_enabled, label: tr! { "zh-Hans" => "评论区", "en" => "Comments" }, checked: app.comments_enabled, style: switch) => app.set_comments_enabled(app.comments_enabled)
-                Switch(id: details_enabled, label: tr! { "zh-Hans" => "歌曲介绍", "en" => "Song Information" }, checked: app.details_enabled, style: switch) => app.set_details_enabled(app.details_enabled)
-                Switch(id: fm_on_start, label: tr! { "zh-Hans" => "启动时打开私人漫游", "en" => "Start with Roaming" }, checked: app.fm_on_start, style: switch) => app.set_fm_on_start(app.fm_on_start)
-            }
-            Slot(id: feature_switches)
-            Switch(id: bern_credit, label: tr! { "zh-Hans" => "显示 Bern 框架署名", "en" => "Show Bern Credit" }, checked: app.bern_credit, style: switch) => app.set_bern_credit(app.bern_credit)
             Picker(id: quality, label: tr! { "zh-Hans" => "音质", "en" => "Quality" }, selected: app.quality, style: menu) => app.set_quality(app.quality)
             loudness_settings(app: app)
+            Switch(id: word_lyrics, label: tr! { "zh-Hans" => "逐字歌词", "en" => "Word-by-Word Lyrics" }, checked: app.word_lyrics, style: switch) => app.set_word_lyrics(app.word_lyrics)
             Switch(id: translation, label: tr! { "zh-Hans" => "歌词翻译", "en" => "Lyric Translations" }, checked: app.show_translation, style: switch) => app.set_show_translation(app.show_translation)
             Switch(id: furigana, label: tr! { "zh-Hans" => "假名注音", "en" => "Furigana" }, checked: app.show_furigana, style: switch) => app.set_show_furigana(app.show_furigana)
-            Switch(id: show_format, label: tr! { "zh-Hans" => "编码与比特率", "en" => "Codec and Bitrate" }, checked: app.show_format, style: switch) => app.set_show_format(app.show_format)
-            Switch(id: play_counts, label: tr! { "zh-Hans" => "播放次数", "en" => "Play Counts" }, checked: app.show_plays, style: switch) => app.set_show_plays(app.show_plays)
-            if app.netease {
-                Switch(id: report_listening, label: tr! { "zh-Hans" => "同步听歌记录", "en" => "Sync Listening" }, checked: app.report_listening, style: switch) => app.set_report_listening(app.report_listening)
-            }
-            Button(id: open_plugins, label: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, icon: "puzzlepiece.extension", width: fill) => app.open_plugins()
+            Switch(id: report_listening, label: tr! { "zh-Hans" => "同步听歌记录", "en" => "Sync Listening" }, checked: app.report_listening, style: switch) => app.set_report_listening(app.report_listening)
+            Slot(id: feature_switches)
             Picker(id: appearance, label: tr! { "zh-Hans" => "外观", "en" => "Appearance" }, selected: app.appearance, style: menu) => app.set_appearance(app.appearance)
-            Switch(id: low_power, label: tr! { "zh-Hans" => "低性能模式", "en" => "Low performance mode" }, checked: app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram), style: switch) => app.set_low_power(app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram))
             LanguagePicker(id: language, label: tr! { "zh-Hans" => "语言", "en" => "Language" })
             Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: caption, emphasis: secondary)
-            if app.bern_credit {
-                Text(content: tr! { "zh-Hans" => "使用Bern框架荣誉构建", "en" => "Proudly built with Bern" }, style: caption, emphasis: tertiary)
-            }
-            if app.update_checking {
-                Progress(label: tr! { "zh-Hans" => "正在检查更新…", "en" => "Checking…" })
-            } else {
-                Button(id: watch_check_update, label: tr! { "zh-Hans" => "检查更新", "en" => "Check for Updates" }, icon: "arrow.clockwise", width: fill) => app.check_update()
-            }
         }
     }
 }

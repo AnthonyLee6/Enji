@@ -589,8 +589,7 @@ pub fn watch_shell(
     ui! {
         Stack {
             Tabs(id: watch_tabs, selection: nav.page, fallback: Page::Library) {
-                Pages(slot: main, all: true)
-                Tab(value: Page::Library, label: tr! { "zh-Hans" => "我的", "en" => "Mine" }, icon: "music.note.list") {
+                Tab(value: Page::Library, label: tr! { "zh-Hans" => "歌单", "en" => "Playlists" }, icon: "music.note.list") {
                     page_view(app: app, page: Page::Library)
                 }
                 Tab(value: Page::Playing, label: tr! { "zh-Hans" => "正在播放", "en" => "Now Playing" }, icon: "play.fill") {
@@ -662,7 +661,7 @@ pub fn page_view(app: enji::Client, page: Page) -> impl View {
 pub fn module_switches(app: enji::Client, shell: shell::Client) -> impl View {
     ui! {
         if window.watch {
-            watch_module_switches(app: app, shell: shell)
+            Column(gap: 0) {}
         } else {
             Column(gap: 0) {
                 if build.modules.recommend && app.netease {
@@ -722,22 +721,4 @@ pub fn module_switches(app: enji::Client, shell: shell::Client) -> impl View {
     }
 }
 
-#[component]
-pub fn watch_module_switches(app: enji::Client, shell: shell::Client) -> impl View {
-    ui! {
-        Section {
-            if build.modules.recommend && app.netease {
-                Switch(id: module_recommend, label: tr! { "zh-Hans" => "推荐", "en" => "For You" }, checked: shell.modules.recommend, style: switch) => shell.set_module("recommend", shell.modules.recommend)
-            }
-            if build.modules.charts && app.netease {
-                Switch(id: module_charts, label: tr! { "zh-Hans" => "排行榜", "en" => "Charts" }, checked: shell.modules.charts, style: switch) => shell.set_module("charts", shell.modules.charts)
-            }
-            if build.modules.search {
-                Switch(id: module_search, label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, checked: shell.modules.search, style: switch) => shell.set_module("search", shell.modules.search)
-                if shell.modules.search && app.netease {
-                    Switch(id: hot_search, label: tr! { "zh-Hans" => "热搜榜", "en" => "Trending" }, checked: app.hot_search, style: switch) => app.set_hot_search(app.hot_search)
-                }
-            }
-        }
-    }
-}
+

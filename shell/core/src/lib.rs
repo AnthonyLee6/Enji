@@ -18,6 +18,9 @@ impl Default for ShellEngine {
 
 impl shell::Commands for ShellEngine {
     fn set_module(&mut self, id: String, on: bool) -> Result<(), CommandError> {
+        #[cfg(target_os = "watchos")]
+        let _ = (id, on);
+        #[cfg(not(target_os = "watchos"))]
         bern::modules::set_enabled(&id, on);
         Ok(())
     }
@@ -29,9 +32,17 @@ impl shell::Engine for ShellEngine {
     }
 
     fn initial_modules(&self) -> Option<Vec<String>> {
-        let kept = store::read("modules.json");
-        let running = kept["running"].as_array()?;
-        Some(running.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+        // Watch focuses strictly on NetEase playlists + playback (no charts, recommend, or search).
+        #[cfg(target_os = "watchos")]
+        {
+            return Some(Vec::new());
+        }
+        #[cfg(not(target_os = "watchos"))]
+        {
+            let kept = store::read("modules.json");
+            let running = kept["running"].as_array()?;
+            Some(running.iter().filter_map(|id| id.as_str().map(str::to_string)).collect())
+        }
     }
 
     fn modules_changed(&mut self, enabled: &[String]) {

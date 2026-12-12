@@ -1588,10 +1588,17 @@ pub async fn run(
         }
         worker.library.save();
     }
-    worker.publish_library();
-    worker.open_left();
-    worker.start_plugins();
-    worker.rescan();
+    #[cfg(not(target_os = "watchos"))]
+    {
+        worker.publish_library();
+        worker.open_left();
+        worker.start_plugins();
+        worker.rescan();
+    }
+    #[cfg(target_os = "watchos")]
+    {
+        worker.open_left();
+    }
     if cookie.is_some() && worker.shared.read(|s| s.netease) {
         worker.fetch_account(false);
     } else if worker.in_heart_mode() {
@@ -1648,7 +1655,13 @@ fn param(value: impl ToString) -> String {
 impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
-            Job::Refresh => self.refresh(),
+            Job::Refresh => {
+                if self.uid <= 0 && store::cookie().is_some() {
+                    self.fetch_account(false);
+                } else {
+                    self.refresh();
+                }
+            }
             Job::SignIn => {
                 if self.shared.read(|s| s.login != Login::In) {
                     self.show_code();
