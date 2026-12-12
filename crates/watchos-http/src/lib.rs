@@ -239,14 +239,13 @@ mod imp {
         )
     }
 
-    /// Execute an HTTP(S) request and buffer the complete response body in memory.
-    pub async fn send_buffered(
+    fn start_buffered(
         method: &str,
         url: &str,
         headers: &[(String, String)],
         body: Option<&[u8]>,
         timeout: Option<Duration>,
-    ) -> Result<BufferedResponse, String> {
+    ) -> Result<(BufferedTaskGuard, oneshot::Receiver<Result<BufferedResponse, String>>), String> {
         let req = build_request(method, url, headers, body, timeout)?;
         let fallback_url = url.to_string();
 
@@ -281,12 +280,23 @@ mod imp {
         );
 
         let task = unsafe { shared_session().dataTaskWithRequest_completionHandler(&req, &handler) };
-        let mut guard = BufferedTaskGuard {
+        let guard = BufferedTaskGuard {
             task: task.clone(),
             disarmed: false,
         };
         task.resume();
+        Ok((guard, rx))
+    }
 
+    /// Execute an HTTP(S) request and buffer the complete response body in memory.
+    pub async fn send_buffered(
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> Result<BufferedResponse, String> {
+        let (mut guard, rx) = start_buffered(method, url, headers, body, timeout)?;
         let outcome = rx
             .await
             .map_err(|_| String::from("NSURLSession completion channel closed"))?;
@@ -402,14 +412,20 @@ mod imp {
         }
     }
 
-    /// Execute an HTTP(S) request and stream response chunks as they arrive.
-    pub async fn send_streaming(
+    fn start_streaming(
         method: &str,
         url: &str,
         headers: &[(String, String)],
         body: Option<&[u8]>,
         timeout: Option<Duration>,
-    ) -> Result<StreamingResponse, String> {
+    ) -> Result<
+        (
+            StreamCancelGuard,
+            oneshot::Receiver<Result<ResponseHead, String>>,
+            mpsc::UnboundedReceiver<Result<Vec<u8>, String>>,
+        ),
+        String,
+    > {
         let req = build_request(method, url, headers, body, timeout)?;
         let config = make_session_config(timeout);
 
@@ -428,7 +444,18 @@ mod imp {
             finished: false,
         };
         task.resume();
+        Ok((guard, head_rx, chunk_rx))
+    }
 
+    /// Execute an HTTP(S) request and stream response chunks as they arrive.
+    pub async fn send_streaming(
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> Result<StreamingResponse, String> {
+        let (guard, head_rx, chunk_rx) = start_streaming(method, url, headers, body, timeout)?;
         let head = head_rx
             .await
             .map_err(|_| String::from("NSURLSession stream closed before response headers"))??;
