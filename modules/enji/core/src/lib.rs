@@ -6,6 +6,7 @@ mod audio;
 mod beats;
 mod covers;
 mod downloads;
+mod http;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod k20;
 mod listens;

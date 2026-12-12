@@ -1,0 +1,63 @@
+name: Build watchOS (URLSession + Ultra 3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-watchos:
+    name: Apple Watch (watchOS)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: watchos-urlsession
+          workspaces: . -> target
+
+      - name: Apple Watch targets
+        run: rustup target add aarch64-apple-watchos aarch64-apple-watchos-sim
+
+      - name: Bern CLI
+        shell: bash
+        run: |
+          rev=$(sed -n '/^bern = /s/.*rev = "\([^"]*\)".*/\1/p' Cargo.toml)
+          test -n "$rev"
+          cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "$rev" bern-cli
+
+      - name: Check watchOS target
+        run: bern check --target watchos
+
+      - name: Package watchOS IPA
+        run: bern package --target watchos
+
+      - name: Inject ATS into Watch Info.plist
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipa=$(ls target/bern/dist/*-watchos.ipa | head -1)
+          test -f "$ipa"
+          work=$(mktemp -d)
+          unzip -q "$ipa" -d "$work"
+          watch_plist="$work/Payload/Enji.app/Watch/Enji.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$watch_plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$watch_plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$watch_plist"
+          echo "=== Patched Watch Info.plist ==="
+          plutil -p "$watch_plist"
+          rm -f "$ipa"
+          (cd "$work" && zip -qry "$OLDPWD/$ipa" Payload)
+          rm -rf "$work"
+          ls -lh target/bern/dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enji-watchos-ultra3
+          path: target/bern/dist/*-watchos.ipa
+          if-no-files-found: error

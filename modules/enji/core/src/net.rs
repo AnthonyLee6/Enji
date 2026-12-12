@@ -1023,7 +1023,7 @@ impl Drop for DoneGuard {
 }
 
 struct Worker {
-    http: reqwest::Client,
+    http: crate::http::Client,
     jobs: mpsc::UnboundedSender<Job>,
     shared: Shared,
     audio: Audio,
@@ -1472,7 +1472,7 @@ pub async fn run(
     let (volume, exclusive) = shared.read(|s| (s.volume, s.usb_exclusive));
     let cookie = store::cookie();
     let mut worker = Worker {
-        http: reqwest::Client::builder()
+        http: crate::http::Client::builder()
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)")
             .build()
             .unwrap_or_default(),
@@ -5793,8 +5793,8 @@ impl Worker {
                 }
             };
             // It plays from the first bytes on; the rest follows.
-            let whole = !preview && response.status() == reqwest::StatusCode::OK
-                && !response.headers().contains_key(reqwest::header::CONTENT_RANGE);
+            let whole = !preview && response.status() == crate::http::StatusCode::OK
+                && !response.headers().contains_key(crate::http::header::CONTENT_RANGE);
             if !whole && !preview {
                 let _ = jobs.send(Job::SourcePrepared { token, level: SourceLevel::partial() });
             } else if whole && key.is_none()
@@ -7109,7 +7109,7 @@ fn report_address(year: i64) -> String {
 
 /// The years with a report, the latest first. The page of a year NetEase
 /// has yet to report on, until around the end of December, has no title.
-async fn report_years(http: &reqwest::Client) -> Vec<i64> {
+async fn report_years(http: &crate::http::Client) -> Vec<i64> {
     let this_year = chrono::Datelike::year(&chrono::Local::now());
     let mut years = Vec::new();
     for year in (FIRST_REPORT..=this_year).rev().map(i64::from) {
@@ -7245,7 +7245,7 @@ fn medals_of(medals: &Value) -> Vec<Medal> {
 }
 
 /// Send `logs` as the web player does: whether NetEase took them.
-async fn send_listens(http: &reqwest::Client, cookie: &str, logs: Vec<Value>) -> bool {
+async fn send_listens(http: &crate::http::Client, cookie: &str, logs: Vec<Value>) -> bool {
     let csrf = cookie.split(';').find_map(|part| part.trim().strip_prefix("__csrf=")).unwrap_or("");
     let form = ncm_api_rs::crypto::weapi(&json!({ "logs": Value::Array(logs).to_string(), "csrf_token": csrf }));
     let answer = http

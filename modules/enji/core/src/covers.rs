@@ -45,7 +45,7 @@ fn fetching() -> &'static Mutex<HashSet<String>> {
 
 /// Fetch the covers of `songs` this device does not keep yet, one after
 /// another, away from the worker.
-pub fn prefetch(http: &reqwest::Client, songs: &[Song]) {
+pub fn prefetch(http: &crate::http::Client, songs: &[Song]) {
     let mut wanted = Vec::new();
     {
         let mut fetching = fetching().lock().unwrap_or_else(|e| e.into_inner());

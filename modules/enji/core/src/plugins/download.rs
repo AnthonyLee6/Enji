@@ -2,7 +2,7 @@
 //! Mirrors are transport candidates only; non-official URLs never use them.
 
 use super::Pack;
-use reqwest::{Client, StatusCode, Url};
+use crate::http::{Client, StatusCode, Url};
 use serde_json::Value;
 use std::future::Future;
 use std::io::{Cursor, Read};

@@ -175,15 +175,15 @@ pub fn sign_in_code(app: enji::Client) -> impl View {
 pub fn sign_in_picture(app: enji::Client) -> impl View {
     ui! {
         Stack(variant: qr, appearance: light) {
-            Column(padding: if window.watch { 6 } else { 16 }) {
+            Column(padding: if window.watch { 8 } else { 16 }) {
                 match app.login {
                     Login::Waiting => {
-                        Image(source: app.qr, width: if window.watch { 96 } else { 200 }, height: if window.watch { 96 } else { 200 }, label: tr! { "zh-Hans" => "登录二维码", "en" => "Sign-in code" }, appear: fade)
+                        Image(source: app.qr, width: if window.watch { 132 } else { 200 }, height: if window.watch { 132 } else { 200 }, label: tr! { "zh-Hans" => "登录二维码", "en" => "Sign-in code" }, appear: fade)
                     }
                     Login::Scanned => {
-                        Column(gap: if window.watch { 4 } else { 10 }, width: if window.watch { 96 } else { 200 }, height: if window.watch { 96 } else { 200 }, align: center, appear: pop) {
+                        Column(gap: if window.watch { 6 } else { 10 }, width: if window.watch { 132 } else { 200 }, height: if window.watch { 132 } else { 200 }, align: center, appear: pop) {
                             Spacer
-                            Image(source: app.scanner_avatar, width: if window.watch { 38 } else { 76 }, height: if window.watch { 38 } else { 76 }, fit: cover, corner: if window.watch { 19 } else { 38 })
+                            Image(source: app.scanner_avatar, width: if window.watch { 48 } else { 76 }, height: if window.watch { 48 } else { 76 }, fit: cover, corner: if window.watch { 24 } else { 38 })
                             if window.watch {
                                 Text(content: app.scanner, style: caption, lines: 1)
                             } else {
@@ -195,7 +195,7 @@ pub fn sign_in_picture(app: enji::Client) -> impl View {
                     }
                     Login::Expired => {
                         Stack {
-                            Image(source: app.qr, width: if window.watch { 96 } else { 200 }, height: if window.watch { 96 } else { 200 }, blur: 10)
+                            Image(source: app.qr, width: if window.watch { 132 } else { 200 }, height: if window.watch { 132 } else { 200 }, blur: 10)
                             Column(gap: 8, align: center) {
                                 if window.watch {
                                     Text(content: tr! { "zh-Hans" => "二维码已失效", "en" => "The code has expired" }, style: caption)
@@ -207,7 +207,7 @@ pub fn sign_in_picture(app: enji::Client) -> impl View {
                         }
                     }
                     _ => {
-                        Column(width: if window.watch { 96 } else { 200 }, height: if window.watch { 96 } else { 200 }, align: center) {
+                        Column(width: if window.watch { 132 } else { 200 }, height: if window.watch { 132 } else { 200 }, align: center) {
                             Spacer
                             Progress(label: tr! { "zh-Hans" => "正在获取二维码", "en" => "Getting the code" })
                             Spacer
@@ -880,10 +880,10 @@ pub fn history_row(app: enji::Client, played: enji::Played) -> impl View {
 #[component]
 pub fn history_line(app: enji::Client, played: enji::Played) -> impl View {
     ui! {
-        Row(gap: if window.watch { 8 } else { 14 }, padding_x: if window.watch { 6 } else { 12 }, padding_y: if window.watch { 5 } else { 7 }, align: center) {
-            Stack(width: if window.watch { 34 } else { 44 }, height: if window.watch { 34 } else { 44 }) {
-                cover_placeholder(side: if window.watch { 34.0 } else { 44.0 })
-                Image(source: played.song.cover, width: if window.watch { 34 } else { 44 }, height: if window.watch { 34 } else { 44 }, fit: cover, corner: 6)
+        Row(gap: if window.watch { 10 } else { 14 }, padding_x: if window.watch { 8 } else { 12 }, padding_y: if window.watch { 6 } else { 7 }, align: center) {
+            Stack(width: if window.watch { 40 } else { 44 }, height: if window.watch { 40 } else { 44 }) {
+                cover_placeholder(side: if window.watch { 40.0 } else { 44.0 })
+                Image(source: played.song.cover, width: if window.watch { 40 } else { 44 }, height: if window.watch { 40 } else { 44 }, fit: cover, corner: 8)
             }
             Column(gap: 3, align: leading) {
                 if played.song.id == app.current_id {
@@ -2027,7 +2027,7 @@ pub fn watch_playlist_row(app: enji::Client, list: enji::Playlist) -> impl View 
         if list.owned {
             Button(id: open_own_list, label: list.name, variant: row, width: fill) {
                 Row(gap: 10, variant: watch_row, align: center) {
-                    Image(source: list.cover, width: 34, height: 34, fit: cover, corner: 6)
+                    Image(source: list.cover, width: 40, height: 40, fit: cover, corner: 8)
                     Column(gap: 1, align: leading) {
                         Text(content: list.name, style: callout, lines: 1)
                         Text(content: list.detail, style: caption, emphasis: secondary, lines: 1)
@@ -2043,7 +2043,7 @@ pub fn watch_playlist_row(app: enji::Client, list: enji::Playlist) -> impl View 
         } else {
             Button(id: open_list, label: list.name, variant: row, width: fill) {
                 Row(gap: 10, variant: watch_row, align: center) {
-                    Image(source: list.cover, width: 34, height: 34, fit: cover, corner: 6)
+                    Image(source: list.cover, width: 40, height: 40, fit: cover, corner: 8)
                     Column(gap: 1, align: leading) {
                         Text(content: list.name, style: callout, lines: 1)
                         Text(content: list.detail, style: caption, emphasis: secondary, lines: 1)
@@ -2063,7 +2063,7 @@ pub fn watch_album_row(app: enji::Client, album: enji::Album) -> impl View {
     ui! {
         Button(id: open_album, label: album.name, variant: row, width: fill) {
             Row(gap: 10, variant: watch_row, align: center) {
-                Image(source: album.cover, width: 34, height: 34, fit: cover, corner: 6)
+                Image(source: album.cover, width: 40, height: 40, fit: cover, corner: 8)
                 Column(gap: 1, align: leading) {
                     Text(content: album.name, style: callout, lines: 1)
                     Text(content: album.detail, style: caption, emphasis: secondary, lines: 1)
@@ -2079,7 +2079,7 @@ pub fn watch_artist_row(app: enji::Client, artist: enji::Artist) -> impl View {
     ui! {
         Button(id: open_artist, label: artist.name, variant: row, width: fill) {
             Row(gap: 10, variant: watch_row, align: center) {
-                Image(source: artist.picture, width: 34, height: 34, fit: cover, corner: 17)
+                Image(source: artist.picture, width: 40, height: 40, fit: cover, corner: 20)
                 Column(gap: 1, align: leading) {
                     Text(content: artist.name, style: callout, lines: 1)
                     Text(content: artist.detail, style: caption, emphasis: secondary, lines: 1)
@@ -2095,7 +2095,7 @@ pub fn watch_user_row(app: enji::Client, user: enji::User) -> impl View {
     ui! {
         Button(id: open_user, label: user.nickname, variant: row, width: fill) {
             Row(gap: 10, variant: watch_row, align: center) {
-                Image(source: user.avatar, width: 34, height: 34, fit: cover, corner: 17)
+                Image(source: user.avatar, width: 40, height: 40, fit: cover, corner: 20)
                 Column(gap: 1, align: leading) {
                     Text(content: user.nickname, style: callout, lines: 1)
                     if user.signature != "" {
@@ -2353,7 +2353,7 @@ pub fn song_row_with_plugin_actions(
 #[component]
 pub fn song_line(app: enji::Client, song: enji::Song, full: bool, marked: bool) -> impl View {
     ui! {
-        Row(gap: if window.watch { 8 } else { 14 }, padding_x: if window.watch { 6 } else { 12 }, padding_y: if window.watch { 5 } else { 7 }, align: center) {
+        Row(gap: if window.watch { 10 } else { 14 }, padding_x: if window.watch { 8 } else { 12 }, padding_y: if window.watch { 6 } else { 7 }, align: center) {
             if full && !window.compact && !window.watch {
                 Column(width: 28, align: center) {
                     if song.id == app.current_id {
@@ -2365,9 +2365,9 @@ pub fn song_line(app: enji::Client, song: enji::Song, full: bool, marked: bool) 
                     }
                 }
             }
-            Stack(width: if window.watch { 34 } else { 44 }, height: if window.watch { 34 } else { 44 }) {
-                cover_placeholder(side: if window.watch { 34.0 } else { 44.0 })
-                Image(source: song.cover, width: if window.watch { 34 } else { 44 }, height: if window.watch { 34 } else { 44 }, fit: cover, corner: 6)
+            Stack(width: if window.watch { 40 } else { 44 }, height: if window.watch { 40 } else { 44 }) {
+                cover_placeholder(side: if window.watch { 40.0 } else { 44.0 })
+                Image(source: song.cover, width: if window.watch { 40 } else { 44 }, height: if window.watch { 40 } else { 44 }, fit: cover, corner: 8)
             }
             Column(gap: if window.watch { 1 } else { 3 }, align: leading) {
                 if song.id == app.current_id {
@@ -3123,23 +3123,23 @@ pub fn lyric_line_button(app: enji::Client, line: LyricLine) -> impl View {
             if window.watch || app.lyric_align == LyricAlign::Leading {
                 Column(
                     gap: 4,
-                    padding_x: if window.watch { 8 } else { 14 },
-                    padding_y: if window.watch { 6 } else { app.lyric_metrics.padding_y },
+                    padding_x: if window.watch { 10 } else { 14 },
+                    padding_y: if window.watch { 7 } else { app.lyric_metrics.padding_y },
                     align: leading,
                     blur: if app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram) { 0.0 } else { line.blur },
                     animate: smooth,
                 ) {
                     if app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram) {
                         if line.current {
-                            Text(content: line.text, style: title2, font_size: if window.watch { 17 } else if window.compact { app.lyric_metrics.compact_current } else { app.lyric_metrics.desktop_current }, bold: true, align: leading, font_family: app.lyric_font)
+                            Text(content: line.text, style: title2, font_size: if window.watch { 19 } else if window.compact { app.lyric_metrics.compact_current } else { app.lyric_metrics.desktop_current }, bold: true, align: leading, font_family: app.lyric_font)
                         } else {
-                            Text(content: line.text, style: title2, font_size: if window.watch { 13 } else if window.compact { app.lyric_metrics.compact_other } else { app.lyric_metrics.desktop_other }, emphasis: secondary, align: leading, font_family: app.lyric_font)
+                            Text(content: line.text, style: title2, font_size: if window.watch { 14 } else if window.compact { app.lyric_metrics.compact_other } else { app.lyric_metrics.desktop_other }, emphasis: secondary, align: leading, font_family: app.lyric_font)
                         }
                     } else {
-                        Text(content: line.text, ruby: if app.show_furigana { line.ruby } else { "" }, lit: if line.current { app.lyric_lit } else { -1.0 }, lit_path: line.word_path, lit_clock: app.lyric_clock, lit_since: app.lyric_since, style: title2, font_size: if window.watch && line.current { 17 } else if window.watch { 13 } else if line.current && window.compact { app.lyric_metrics.compact_current } else if line.current { app.lyric_metrics.desktop_current } else if window.compact { app.lyric_metrics.compact_other } else { app.lyric_metrics.desktop_other }, bold: line.current, align: leading, animate: smooth, font_family: app.lyric_font)
+                        Text(content: line.text, ruby: if app.show_furigana { line.ruby } else { "" }, lit: if line.current { app.lyric_lit } else { -1.0 }, lit_path: line.word_path, lit_clock: app.lyric_clock, lit_since: app.lyric_since, style: title2, font_size: if window.watch && line.current { 19 } else if window.watch { 14 } else if line.current && window.compact { app.lyric_metrics.compact_current } else if line.current { app.lyric_metrics.desktop_current } else if window.compact { app.lyric_metrics.compact_other } else { app.lyric_metrics.desktop_other }, bold: line.current, align: leading, animate: smooth, font_family: app.lyric_font)
                     }
                     if line.translated && app.show_translation {
-                        Text(content: line.translation, font_size: if window.watch { 11 } else if window.compact { app.lyric_metrics.compact_tr } else if line.current { app.lyric_metrics.desktop_tr_current } else { app.lyric_metrics.desktop_tr_other }, emphasis: secondary, align: leading, animate: smooth, font_family: app.lyric_font)
+                        Text(content: line.translation, font_size: if window.watch { 12 } else if window.compact { app.lyric_metrics.compact_tr } else if line.current { app.lyric_metrics.desktop_tr_current } else { app.lyric_metrics.desktop_tr_other }, emphasis: secondary, align: leading, animate: smooth, font_family: app.lyric_font)
                     }
                 }
             } else if app.lyric_align == LyricAlign::Center {
@@ -3208,7 +3208,7 @@ pub fn lyrics(app: enji::Client, #[session] draft: MainDraft) -> impl View {
                         }
                         // Room under the last lines, so they too can come up to
                         // the sung line's place.
-                        Column(height: if window.watch { 96 } else { 460 }) {
+                        Column(height: if window.watch { 124 } else { 460 }) {
                             Spacer
                         }
                     }
@@ -3315,9 +3315,9 @@ pub fn like_button(app: enji::Client) -> impl View {
 pub fn watch_like_button(app: enji::Client) -> impl View {
     ui! {
         if app.current_liked {
-            IconButton(id: unlike, icon: "heart.fill", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "取消喜欢", "en" => "Unlike" }, nudge: app.current_liked) => app.toggle_like()
+            IconButton(id: unlike, icon: "heart.fill", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "取消喜欢", "en" => "Unlike" }, nudge: app.current_liked) => app.toggle_like()
         } else {
-            IconButton(id: like, icon: "heart", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "喜欢", "en" => "Like" }) => app.toggle_like()
+            IconButton(id: like, icon: "heart", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "喜欢", "en" => "Like" }) => app.toggle_like()
         }
     }
 }
@@ -3355,21 +3355,21 @@ pub fn mode_button(app: enji::Client) -> impl View {
 pub fn watch_mode_button(app: enji::Client) -> impl View {
     ui! {
         if app.fm {
-            IconButton(id: fm_dislike, icon: "trash", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "不喜欢", "en" => "Dislike" }) => app.fm_dislike()
+            IconButton(id: fm_dislike, icon: "trash", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "不喜欢", "en" => "Dislike" }) => app.fm_dislike()
         } else {
             match app.mode {
                 PlayMode::RepeatAll => {
-                    IconButton(id: repeat_all, icon: "repeat", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "列表循环", "en" => "Repeat All" }) => app.next_mode()
+                    IconButton(id: repeat_all, icon: "repeat", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "列表循环", "en" => "Repeat All" }) => app.next_mode()
                 }
                 PlayMode::RepeatOne => {
-                    IconButton(id: repeat_one, icon: "repeat.1", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "单曲循环", "en" => "Repeat One" }) => app.next_mode()
+                    IconButton(id: repeat_one, icon: "repeat.1", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "单曲循环", "en" => "Repeat One" }) => app.next_mode()
                 }
                 PlayMode::Shuffle => {
-                    IconButton(id: shuffle, icon: "shuffle", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" }) => app.next_mode()
+                    IconButton(id: shuffle, icon: "shuffle", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" }) => app.next_mode()
                 }
                 PlayMode::Heart => {
                     Stack(variant: tint) {
-                        IconButton(id: heart, icon: "heart.fill", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "心动模式", "en" => "Heart Mode" }) => app.next_mode()
+                        IconButton(id: heart, icon: "heart.fill", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "心动模式", "en" => "Heart Mode" }) => app.next_mode()
                     }
                 }
             }
@@ -3605,12 +3605,12 @@ pub fn watch_now_playing(
         Stack(appearance: dark) {
             if let Some(song) = app.current {
                 if app.panel_open {
-                    Column(gap: 2, padding_x: 6) {
+                    Column(gap: 2, padding_x: 8) {
                         Column(variant: watch_top_room) {}
                         Row(gap: 6, padding_x: 8, align: center) {
                             Text(content: song.name, style: caption, bold: true, lines: 1, font_family: app.track_font)
                             Spacer
-                            IconButton(id: watch_close_panel, icon: "chevron.down", height: 28, font_size: 14, label: tr! { "zh-Hans" => "收起", "en" => "Close" }) => app.toggle_panel(app.panel)
+                            IconButton(id: watch_close_panel, icon: "chevron.down", height: 32, font_size: 15, label: tr! { "zh-Hans" => "收起", "en" => "Close" }) => app.toggle_panel(app.panel)
                         }
                         match app.panel {
                             Panel::Lyrics => { lyrics(app: app) }
@@ -3619,35 +3619,36 @@ pub fn watch_now_playing(
                         }
                     }
                 } else {
-                    Column(gap: 4, padding_x: 10, align: center) {
+                    Column(gap: 6, padding_x: 10, align: center) {
                         Column(variant: watch_top_room) {}
-                        Row(gap: 2, align: center) {
-                            Column(gap: 1, padding_x: if app.has_player_actions { 2 } else { 8 }, align: center) {
+                        Row(gap: 4, align: center) {
+                            Column(gap: 2, padding_x: if app.has_player_actions { 2 } else { 8 }, align: center) {
                                 Text(content: song.name, style: headline, bold: true, lines: 1, font_family: app.track_font)
                                 Text(content: song.artists, style: caption, emphasis: secondary, lines: 1, font_family: app.track_font)
                             }
                             player_plugin_button(app: app, song: song)
                         }
                         Spacer
-                        Row(gap: 6, align: center) {
-                            IconButton(id: watch_previous, icon: "backward.fill", height: 36, font_size: 16, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
+                        Row(gap: 10, align: center) {
+                            IconButton(id: watch_previous, icon: "backward.fill", height: 42, font_size: 18, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
                             Stack(align: center) {
-                                Progress(style: ring, value: app.progress, total: 1, width: 54, stroke_width: 3, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" })
+                                Progress(style: ring, value: app.progress, total: 1, width: 66, stroke_width: 4, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" })
                                 Stack(nudge_key: app.cover_pulse_soft, nudge_scale: 1.04, nudge_motion: beat) {
                                     if app.playing {
-                                        IconButton(id: watch_pause, icon: "pause.fill", height: 44, font_size: 20, prominence: prominent, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
+                                        IconButton(id: watch_pause, icon: "pause.fill", height: 54, font_size: 24, prominence: prominent, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
                                     } else {
-                                        IconButton(id: watch_play, icon: "play.fill", height: 44, font_size: 20, prominence: prominent, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
+                                        IconButton(id: watch_play, icon: "play.fill", height: 54, font_size: 24, prominence: prominent, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
                                     }
                                 }
                             }
-                            IconButton(id: watch_next, icon: "forward.fill", height: 36, font_size: 16, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
+                            IconButton(id: watch_next, icon: "forward.fill", height: 42, font_size: 18, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
                         }
+                        bar_time(app: app)
                         Spacer
-                        Row(gap: 6, padding_y: 2, align: center) {
+                        Row(gap: 10, padding_y: 4, align: center) {
                             like_button(app: app)
-                            IconButton(id: watch_lyrics, icon: "quote.bubble", height: 32, font_size: 15, prominence: plain, label: tr! { "zh-Hans" => "歌词", "en" => "Lyrics" }) => app.toggle_panel(Panel::Lyrics)
-                            PopoverButton(id: watch_queue, presented: draft.now_queue_open, label: tr! { "zh-Hans" => "播放列表", "en" => "Queue" }, icon: "music.note.list", font_size: 15, prominence: plain) {
+                            IconButton(id: watch_lyrics, icon: "quote.bubble", height: 36, font_size: 17, prominence: plain, label: tr! { "zh-Hans" => "歌词", "en" => "Lyrics" }) => app.toggle_panel(Panel::Lyrics)
+                            PopoverButton(id: watch_queue, presented: draft.now_queue_open, label: tr! { "zh-Hans" => "播放列表", "en" => "Queue" }, icon: "music.note.list", font_size: 17, prominence: plain) {
                                 watch_queue_list(app: app)
                             }
                             mode_button(app: app)
@@ -3870,7 +3871,7 @@ pub fn queue_song_line(app: enji::Client, song: enji::Song) -> impl View {
     ui! {
         Row(gap: if window.watch { 8 } else { 10 }, padding_x: 8, padding_y: 6, align: center) {
             if window.watch {
-                Image(source: song.cover, width: 30, height: 30, fit: cover, corner: 6)
+                Image(source: song.cover, width: 36, height: 36, fit: cover, corner: 7)
             } else {
                 Stack(width: 40, height: 40) {
                     cover_placeholder(side: 40.0)

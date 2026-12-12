@@ -106,15 +106,15 @@ style! {
     #[target(android)]
     Row.close_now { padding_x: 24, padding_y: 44 }
 
-    // Watch pages: room inside a round bezel on Wear OS, flush below the
-    // status bar on Apple Watch's rectangular screen.
+    // Watch pages: room inside a round bezel on Wear OS, balanced margins
+    // for Apple Watch Ultra 3's 49mm (211x257 pt) display on watchOS.
     Column.watch_page { padding_x: 14, padding_y: 22 }
     #[target(watchos)]
-    Column.watch_page { padding_x: 6, padding_y: 4 }
+    Column.watch_page { padding_x: 8, padding_y: 6 }
 
     Column.watch_modal { padding_x: 16, padding_y: 24 }
     #[target(watchos)]
-    Column.watch_modal { padding_x: 8, padding_y: 6 }
+    Column.watch_modal { padding_x: 10, padding_y: 8 }
 
     Column.watch_inset { padding_x: 6 }
     #[target(watchos)]
@@ -126,7 +126,7 @@ style! {
 
     Row.watch_row { padding_x: 10, padding_y: 8 }
     #[target(watchos)]
-    Row.watch_row { padding_x: 6, padding_y: 5 }
+    Row.watch_row { padding_x: 8, padding_y: 7 }
 
     // The settings' cards, and the cover's place while nothing plays.
     Stack.card {
@@ -601,18 +601,18 @@ pub fn watch_shell(
                 }
                 TabAccessory(shown: nav.page != Page::Playing && app.current_id != 0) {
                     if let Some(song) = app.current {
-                        Row(gap: 6, align: center) {
+                        Row(gap: 8, align: center) {
                             Button(id: watch_mini_open, label: tr! { "zh-Hans" => "正在播放：{name}", "en" => "Now playing: {name}"; name: song.name }, variant: bare, width: fill) {
-                                Row(gap: 6, align: center) {
-                                    Image(source: song.cover, width: 22, height: 22, fit: cover, corner: 11)
+                                Row(gap: 8, align: center) {
+                                    Image(source: song.cover, width: 26, height: 26, fit: cover, corner: 13)
                                     Text(content: song.name, style: caption, lines: 1, font_family: app.track_font)
                                     Spacer
                                 }
                             } => nav.page.set(Page::Playing)
                             if app.playing {
-                                IconButton(id: watch_mini_pause, icon: "pause.fill", font_size: 14, height: 28, prominence: plain, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
+                                IconButton(id: watch_mini_pause, icon: "pause.fill", font_size: 15, height: 32, prominence: plain, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
                             } else {
-                                IconButton(id: watch_mini_play, icon: "play.fill", font_size: 14, height: 28, prominence: plain, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
+                                IconButton(id: watch_mini_play, icon: "play.fill", font_size: 15, height: 32, prominence: plain, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
                             }
                         }
                     }

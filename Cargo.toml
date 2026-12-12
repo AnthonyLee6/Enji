@@ -3,6 +3,7 @@ resolver = "3"
 # Bern's own workspace: the framework the application builds with.
 members = [
     "crates/enji-probe",
+    "crates/watchos-http",
     "shell/protocol",
     "shell/core",
     "shell/ui",
@@ -41,7 +42,8 @@ bern-script = { git = "https://github.com/AimesSoft/Bern.git", rev = "9182511150
 enji-protocol = { path = "modules/enji/protocol" }
 enji-kit = { path = "modules/enji/kit" }
 enji-ui = { path = "modules/enji/ui" }
-ncm-api-rs = "0.1.0"
+ncm-api-rs = { path = "vendor/ncm-api-rs" }
+watchos-http = { path = "crates/watchos-http" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 serde_json = "1"
 anyhow = "1"

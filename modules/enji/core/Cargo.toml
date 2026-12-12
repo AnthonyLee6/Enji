@@ -51,9 +51,14 @@ objc2-avf-audio = { version = "0.3", default-features = false, features = [
 ] }
 
 # Apple Watch has no AudioToolbox; AVAudioEngine pulls samples from rodio's mixer.
+# watchOS blocks BSD sockets on physical hardware (TN3135); route HTTP via NSURLSession.
 [target.'cfg(target_os = "watchos")'.dependencies]
 block2 = "0.6"
+bytes = "1"
 objc2 = "0.6"
+serde = "1"
+serde_urlencoded = "0.7"
+watchos-http.workspace = true
 objc2-avf-audio = { version = "0.3", default-features = false, features = [
     "std",
     "AVAudioEngine",

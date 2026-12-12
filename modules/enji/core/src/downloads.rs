@@ -235,7 +235,7 @@ fn tag(path: &Path, song: &Song, cover: Option<Vec<u8>>) {
 /// why it could not be downloaded.
 pub async fn fetch(
     client: &ApiClient,
-    http: &reqwest::Client,
+    http: &crate::http::Client,
     song: &Song,
     level: &str,
     progress: impl Fn(f64),

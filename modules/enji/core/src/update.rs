@@ -21,7 +21,7 @@ pub struct Release {
 /// Fetch the latest GitHub release: prefers the JSON API (with release notes)
 /// and falls back to following the `/releases/latest` redirect when rate-limited
 /// or unreachable.
-pub async fn fetch_latest(http: &reqwest::Client, current_version: &str) -> Result<Release, String> {
+pub async fn fetch_latest(http: &crate::http::Client, current_version: &str) -> Result<Release, String> {
     let user_agent = format!("Enji/{current_version}");
     if let Some(release) = fetch_via_api(http, &user_agent).await {
         return Ok(release);
@@ -32,7 +32,7 @@ pub async fn fetch_latest(http: &reqwest::Client, current_version: &str) -> Resu
     Err("检查更新失败，请稍后重试".to_string())
 }
 
-async fn fetch_via_api(http: &reqwest::Client, user_agent: &str) -> Option<Release> {
+async fn fetch_via_api(http: &crate::http::Client, user_agent: &str) -> Option<Release> {
     let resp = http
         .get(GITHUB_RELEASES_API)
         .header("User-Agent", user_agent)
@@ -60,7 +60,7 @@ async fn fetch_via_api(http: &reqwest::Client, user_agent: &str) -> Option<Relea
     Some(Release { version, notes, url })
 }
 
-async fn fetch_via_redirect(http: &reqwest::Client, user_agent: &str) -> Option<Release> {
+async fn fetch_via_redirect(http: &crate::http::Client, user_agent: &str) -> Option<Release> {
     let resp = http
         .get(GITHUB_RELEASES_LATEST_URL)
         .header("User-Agent", user_agent)

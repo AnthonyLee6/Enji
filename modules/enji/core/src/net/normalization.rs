@@ -19,8 +19,8 @@ pub(super) fn digest(value: &[u8]) -> String {
 /// An ETag is a version of a *resource*, not of an entire service. Do not reuse weak
 /// validators, strip signed query strings, or key by a song id / requested quality alone.
 /// A signed URL that changes can cause a cache miss; that is preferable to a wrong gain.
- pub(super) fn etag_key(id: i64, response: &reqwest::Response) -> Option<String> {
-    let tag = response.headers().get(reqwest::header::ETAG)?.to_str().ok()?.trim();
+ pub(super) fn etag_key(id: i64, response: &crate::http::Response) -> Option<String> {
+    let tag = response.headers().get(crate::http::header::ETAG)?.to_str().ok()?.trim();
     if tag.len() < 3 || !tag.starts_with('"') || !tag.ends_with('"') { return None; }
     Some(format!("http:{}", digest(json!([id, response.url().as_str(), tag]).to_string().as_bytes())))
 }
