@@ -381,7 +381,7 @@ pub fn main_window(
             // under the title bar too, washed so the pages stay easy to read;
             // hidden while the playing sheet covers the whole window.
             if let Some(song) = app.current {
-                if app.backdrop && !(app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram)) && (!draft.now || window.tv || window.watch) {
+                if !window.watch && app.backdrop && !(app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram)) && (!draft.now || window.tv) {
                     Stack(under_bars: true) {
                         Canvas(label: song.name) {
                             Shape(kind: rect, fill: surface.canvas)

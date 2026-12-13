@@ -9,10 +9,11 @@
 //!   `AVAudioSessionMediaServicesWereResetNotification`.
 //! - When AirPods disconnect (`OldDeviceUnavailable`) or an interruption begins,
 //!   flags an immediate pause request so the UI never pretends to play.
-//! - Keeps the `rodio` `DynamicMixer` behind an `Arc<Mutex<...>>` so rebuilding
+//! - Keeps the `rodio` mixer on a dedicated decoder thread so rebuilding
 //!   `AVAudioEngine` / `AVAudioSourceNode` and re-activating `AVAudioSession` on
 //!   user Play resumes cleanly from the exact playback position.
 
+use crate::watch_pcm::Pcm;
 use block2::RcBlock;
 use objc2::{
     AnyThread,
@@ -35,7 +36,7 @@ use objc2_foundation::{
 };
 use rodio::{
     Sink,
-    dynamic_mixer::{DynamicMixer, DynamicMixerController, mixer},
+    dynamic_mixer::{DynamicMixerController, mixer},
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -78,7 +79,7 @@ impl WatchAudioEvents {
 /// The running watchOS output. Lives on the `enji-audio` thread.
 pub struct Output {
     controller: Arc<DynamicMixerController<f32>>,
-    mixer: Arc<Mutex<DynamicMixer<f32>>>,
+    mixer: Arc<Pcm>,
     muted: Arc<AtomicBool>,
     events: Arc<WatchAudioEvents>,
     engine: Retained<AVAudioEngine>,
@@ -88,6 +89,7 @@ pub struct Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
+        self.mixer.close();
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             let center = NSNotificationCenter::defaultCenter();
             for token in self.observers.drain(..) {
@@ -152,7 +154,7 @@ fn activate_session() -> bool {
 }
 
 fn build_engine(
-    mixer: Arc<Mutex<DynamicMixer<f32>>>,
+    mixer: Arc<Pcm>,
     muted: Arc<AtomicBool>,
 ) -> Result<(Retained<AVAudioEngine>, Retained<AVAudioSourceNode>), String> {
     let format = unsafe {
@@ -192,7 +194,7 @@ fn build_engine(
                             std::slice::from_raw_parts_mut(buffers[0].mData.cast::<f32>(), frames);
                         let right =
                             std::slice::from_raw_parts_mut(buffers[1].mData.cast::<f32>(), frames);
-                        if !is_muted && let Ok(mut mix) = mixer.try_lock() {
+                        if !is_muted && let Some(mut mix) = mixer.read() {
                             for i in 0..frames {
                                 let l = mix.next().unwrap_or(0.0);
                                 let r = mix.next().unwrap_or(0.0);
@@ -222,7 +224,7 @@ fn build_engine(
                             buffers[0].mData.cast::<f32>(),
                             usable,
                         );
-                        if !is_muted && let Ok(mut mix) = mixer.try_lock() {
+                        if !is_muted && let Some(mut mix) = mixer.read() {
                             for frame in out.chunks_exact_mut(ch) {
                                 let l = mix.next().unwrap_or(0.0);
                                 let r = mix.next().unwrap_or(0.0);
@@ -261,7 +263,6 @@ fn build_engine(
         engine.attachNode(&source_node);
         let main_mixer = engine.mainMixerNode();
         engine.connect_to_format(&source_node, &main_mixer, Some(&format));
-        engine.prepare();
     }
     Ok((engine, source_node))
 }
@@ -376,24 +377,16 @@ fn register_observers(
 impl Output {
     pub fn open_watch(wake: impl Fn() + Send + Sync + 'static) -> Result<Output, String> {
         let (controller, source) = mixer::<f32>(CHANNELS, RATE);
-        let mixer = Arc::new(Mutex::new(source));
+        let mixer = Pcm::new(source)?;
         let muted = Arc::new(AtomicBool::new(false));
         let events = Arc::new(WatchAudioEvents::new());
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
 
-        // Configure session before building the engine; even if AirPods aren't
-        // connected yet at launch, keep the Output alive so the user can tap
-        // Play once headphones/speaker are ready.
-        let session_ok = activate_session();
-        let (engine, source_node) = build_engine(Arc::clone(&mixer), Arc::clone(&muted))?;
-        let started = if session_ok {
-            unsafe { engine.startAndReturnError().is_ok() }
-        } else {
-            false
-        };
-        if !started {
-            events.needs_restart.store(true, Ordering::Release);
-        }
+        // Browsing playlists must not seize the AirPods or run an idle engine.
+        // The first Play activates the session and starts the decoder.
+        let (engine, source_node) = build_engine(Arc::clone(&mixer), Arc::clone(&muted))
+            .inspect_err(|_| mixer.close())?;
+        events.needs_restart.store(true, Ordering::Release);
 
         let observers = register_observers(&events, wake);
 
@@ -418,6 +411,7 @@ impl Output {
     /// Tear down the old `AVAudioEngine` and spin up a fresh one attached to the
     /// exact same `rodio` mixer, preserving the playing song and its position.
     pub fn rebuild_engine(&mut self) -> Result<(), String> {
+        self.mixer.run(false);
         unsafe {
             self.engine.stop();
         }
@@ -430,6 +424,7 @@ impl Output {
                 .startAndReturnError()
                 .map_err(|err| format!("音频引擎重启失败（{err}）"))?;
         }
+        self.mixer.run(true);
         self.events.needs_restart.store(false, Ordering::Release);
         self.events.needs_rebuild.store(false, Ordering::Release);
         Ok(())
@@ -464,6 +459,7 @@ impl Output {
             self.engine.startAndReturnError().is_ok()
         };
         if started && unsafe { self.engine.isRunning() } {
+            self.mixer.run(true);
             self.events.needs_restart.store(false, Ordering::Release);
             return true;
         }
@@ -472,9 +468,13 @@ impl Output {
         self.rebuild_engine().is_ok()
     }
 
-    /// Pause the `AVAudioEngine` while playback is paused or ended to save battery
-    /// and reflect the paused state to watchOS.
+    /// Allow seek acknowledgement even when the hardware is paused.
+    pub fn set_seeking(&self, on: bool) {
+        self.mixer.seek(on);
+    }
+
     pub fn rest(&mut self) {
+        self.mixer.run(false);
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             if self.engine.isRunning() {
                 self.engine.pause();

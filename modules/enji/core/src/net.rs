@@ -1722,6 +1722,7 @@ pub async fn run(
     }
     worker.refresh();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Plugins hear the music's loudness and answer more often than that:
     // often enough for a pulse to land on the beat.
     let mut quick = tokio::time::interval(Duration::from_millis(25));
@@ -7059,6 +7060,7 @@ impl Worker {
 
     /// Where the song is, its lyric line, and the next song when it ends.
     fn tick(&mut self) {
+        #[cfg(not(target_os = "watchos"))]
         self.sync_mini_window_open();
 
         let ui_lang_now = bern::platform::ui_language();
@@ -7212,6 +7214,10 @@ impl Worker {
             self.counted = self.token;
             crate::plays::played(id);
             self.show_counts();
+        }
+        // A watch has a whole-second clock and no animated progress bar.
+        if cfg!(target_os = "watchos") && !next_second && status.ended.is_none() && status.playing {
+            return;
         }
         let (length, line_changed) =
             self.shared.read(|s| (s.current.as_ref().map_or(0.0, |song| song.seconds), s.line != line));

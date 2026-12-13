@@ -33,6 +33,8 @@ mod usb_audio;
 mod watch_link;
 #[cfg(target_os = "watchos")]
 mod watch_audio;
+#[cfg(any(target_os = "watchos", test))]
+mod watch_pcm;
 
 use bern::{media::MediaSource, CommandError};
 use enji_kit::{convert, plays};

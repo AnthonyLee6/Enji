@@ -698,7 +698,6 @@ impl Output {
     fn release(&mut self) {}
     fn refresh_before_play(&mut self) {}
     fn mark_missing(&mut self, _: bool) {}
-    fn set_seeking(&self, _: bool) {}
     fn can_suspend_on_output_error(&self) -> bool { false }
 }
 
@@ -961,7 +960,10 @@ impl Seek for Reader {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let (lock, arrived) = &*self.stream.inner;
         let mut buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_len = buffer.data.len();
+        let mut changed = Instant::now();
         let end = loop {
+            if buffer.cancelled { return Err(std::io::ErrorKind::Interrupted.into()); }
             if let Some(total) = buffer.total {
                 break total;
             }
@@ -970,6 +972,12 @@ impl Seek for Reader {
             }
             if !matches!(to, SeekFrom::End(_)) {
                 break 0;
+            }
+            if last_len != buffer.data.len() {
+                last_len = buffer.data.len();
+                changed = Instant::now();
+            } else if changed.elapsed() >= STREAM_STALL_TIMEOUT {
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
             buffer = arrived.wait_timeout(buffer, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
         };
@@ -1114,6 +1122,7 @@ impl Decoded {
                     self.channels = spec.channels.count() as u16;
                     self.rate = spec.rate;
                     self.samples = buffer.samples().to_vec();
+                    #[cfg(not(target_os = "watchos"))]
                     self.meter();
                     self.at = self.skip.min(self.samples.len());
                     self.skip -= self.at;
@@ -1460,11 +1469,22 @@ fn run(
     let mut looked = Instant::now();
     loop {
         let mut moving = false;
+        #[cfg(target_os = "watchos")]
+        let received = {
+            // Commands and audio route notifications wake this wait immediately.
+            let active = current.is_some() && sink.as_ref().is_some_and(|s| !s.is_paused());
+            commands.recv_timeout(Duration::from_millis(if active { 100 } else { 1000 }))
+        };
+        #[cfg(not(target_os = "watchos"))]
         let received = commands
             .recv_timeout(Duration::from_millis(30))
             .map(|cmd| coalesce_command(cmd, &commands));
         match received {
             Ok(Command::Play(token, stream, requested)) => {
+                #[cfg(target_os = "watchos")]
+                if current.is_some() {
+                    output.rest();
+                }
                 sink = None;
                 current = None;
                 song = None;
@@ -1621,6 +1641,15 @@ fn run(
             }
             Ok(Command::Seek(seconds)) => {
                 let target = Duration::from_secs_f64(seconds.max(0.0));
+                #[cfg(target_os = "watchos")]
+                if let Some(active) = sink.as_ref().filter(|s| s.is_paused()) {
+                    // The PCM worker drives the seek without waking the speaker.
+                    if !seek_sink(&output, active, target) {
+                        report(&|s| s.error = Some("暂时无法跳转到该位置".into()));
+                    }
+                    report(&|s| s.position = active.get_pos().as_secs_f64());
+                    continue;
+                }
                 if let Some(active) = sink.take() {
                     if output.is_broken() {
                         let paused = active.is_paused();
