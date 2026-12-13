@@ -5,11 +5,44 @@
 //! `reqwest` / `hyper` / `tokio` TCP connectors even though they appear to work
 //! in the watchOS Simulator. Routing HTTP(S) through Foundation's `NSURLSession`
 //! works over Bluetooth companion relay, Wi-Fi, and Cellular on real devices.
+//!
+//! Crash-safety & network-transition hardening:
+//! - Every Objective-C callback / delegate method wraps its body in
+//!   `std::panic::catch_unwind` so no Rust panic can unwind across FFI.
+//! - Empty `NSData` payloads are checked via `length() == 0` before copying.
+//! - `URLSession:didBecomeInvalidWithError:` is implemented so abrupt system
+//!   invalidation during Wi-Fi/Cellular/BT handoffs cleanly wakes waiters.
+//! - Transient network-switch errors retry automatically on a fresh ephemeral
+//!   `NSURLSession` to avoid wedged keep-alive socket pools.
+//! - Hard `tokio::time::timeout` guards prevent indefinite hangs if Foundation
+//!   drops a callback during a network teardown.
 
 #![cfg_attr(not(target_os = "watchos"), allow(dead_code, unused_imports))]
 
+/// Returns true for `NSURLErrorDomain` codes commonly observed on Apple Watch
+/// while handing off between Bluetooth companion relay, Wi-Fi, and Cellular.
+pub fn is_transient_network_error(err: &str) -> bool {
+    const TRANSIENT_CODES: [&str; 8] = [
+        "code -1001", // NSURLErrorTimedOut
+        "code -1003", // NSURLErrorCannotFindHost (transient DNS handoff)
+        "code -1004", // NSURLErrorCannotConnectToHost
+        "code -1005", // NSURLErrorNetworkConnectionLost
+        "code -1009", // NSURLErrorNotConnectedToInternet (brief switch dip)
+        "code -1020", // NSURLErrorDataNotAllowed (brief cellular attach)
+        "code -1200", // NSURLErrorSecureConnectionFailed (TLS mid-switch)
+        "code -1006", // NSURLErrorDNSLookupFailed
+    ];
+    TRANSIENT_CODES.iter().any(|code| err.contains(code))
+}
+
+/// Returns true when `NSURLSession` reports explicit task cancellation (`-999`).
+pub fn is_cancelled_error(err: &str) -> bool {
+    err.contains("code -999")
+}
+
 #[cfg(target_os = "watchos")]
 mod imp {
+    use super::{is_cancelled_error, is_transient_network_error};
     use block2::{DynBlock, RcBlock};
     use objc2::{
         AnyThread, DefinedClass, Message, define_class, msg_send,
@@ -25,10 +58,16 @@ mod imp {
     };
     use std::{
         collections::HashSet,
+        panic::{AssertUnwindSafe, catch_unwind},
         sync::{Arc, Mutex, OnceLock},
         time::Duration,
     };
     use tokio::sync::{mpsc, oneshot};
+
+    const BUFFERED_HARD_TIMEOUT: Duration = Duration::from_secs(36);
+    const STREAM_HEAD_HARD_TIMEOUT: Duration = Duration::from_secs(36);
+    const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    const RETRY_DELAYS_MS: [u64; 2] = [350, 900];
 
     #[derive(Debug, Clone)]
     pub struct ResponseHead {
@@ -53,12 +92,14 @@ mod imp {
 
     impl Drop for StreamCancelGuard {
         fn drop(&mut self) {
-            if !self.finished {
-                self.task.cancel();
-                self.session.invalidateAndCancel();
-            } else {
-                self.session.finishTasksAndInvalidate();
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if !self.finished {
+                    self.task.cancel();
+                    self.session.invalidateAndCancel();
+                } else {
+                    self.session.finishTasksAndInvalidate();
+                }
+            }));
         }
     }
 
@@ -70,15 +111,19 @@ mod imp {
 
     impl StreamingResponse {
         pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
-            match self.rx.recv().await {
-                Some(Ok(chunk)) => Ok(Some(chunk)),
-                Some(Err(err)) => {
+            match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, self.rx.recv()).await {
+                Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+                Ok(Some(Err(err))) => {
                     self.guard.finished = true;
                     Err(err)
                 }
-                None => {
+                Ok(None) => {
                     self.guard.finished = true;
                     Ok(None)
+                }
+                Err(_) => {
+                    self.guard.finished = false;
+                    Err(String::from("网络流读取超时（code -1001）"))
                 }
             }
         }
@@ -94,15 +139,24 @@ mod imp {
     }
 
     struct BufferedTaskGuard {
+        /// Some when this request owns a dedicated fresh session (used on retries).
+        owned_session: Option<Retained<NSURLSession>>,
         task: Retained<NSURLSessionDataTask>,
         disarmed: bool,
     }
 
     impl Drop for BufferedTaskGuard {
         fn drop(&mut self) {
-            if !self.disarmed {
-                self.task.cancel();
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if !self.disarmed {
+                    self.task.cancel();
+                    if let Some(session) = &self.owned_session {
+                        session.invalidateAndCancel();
+                    }
+                } else if let Some(session) = &self.owned_session {
+                    session.finishTasksAndInvalidate();
+                }
+            }));
         }
     }
 
@@ -117,7 +171,7 @@ mod imp {
         config.setAllowsExpensiveNetworkAccess(true);
         config.setAllowsConstrainedNetworkAccess(true);
         config.setWaitsForConnectivity(true);
-        config.setTimeoutIntervalForRequest(timeout.map_or(25.0, |t| t.as_secs_f64().max(1.0)));
+        config.setTimeoutIntervalForRequest(timeout.map_or(20.0, |t| t.as_secs_f64().clamp(2.0, 30.0)));
         config.setTimeoutIntervalForResource(resource_timeout);
         config
     }
@@ -127,9 +181,23 @@ mod imp {
         SESSION.get_or_init(|| {
             // Wait through Bluetooth/Wi-Fi -> standalone cellular handoff, but cap
             // total resource wait so API calls never hang indefinitely offline.
-            let config = make_session_config(Some(Duration::from_secs(20)), 35.0);
+            let config = make_session_config(Some(Duration::from_secs(18)), 32.0);
             NSURLSession::sessionWithConfiguration(&config)
         })
+    }
+
+    fn fresh_buffered_session(timeout: Option<Duration>) -> Retained<NSURLSession> {
+        let req_timeout = timeout.unwrap_or(Duration::from_secs(18));
+        let res_timeout = req_timeout.as_secs_f64().clamp(12.0, 32.0);
+        let config = make_session_config(Some(req_timeout), res_timeout);
+        NSURLSession::sessionWithConfiguration(&config)
+    }
+
+    fn nsdata_to_vec_safe(data: &NSData) -> Vec<u8> {
+        if data.length() == 0 {
+            return Vec::new();
+        }
+        data.to_vec()
     }
 
     fn build_request(
@@ -146,7 +214,7 @@ mod imp {
         req.setHTTPMethod(&NSString::from_str(method));
         req.setHTTPShouldHandleCookies(false);
         if let Some(t) = timeout {
-            req.setTimeoutInterval(t.as_secs_f64().max(1.0));
+            req.setTimeoutInterval(t.as_secs_f64().clamp(2.0, 60.0));
         }
 
         let mut seen = HashSet::new();
@@ -254,6 +322,7 @@ mod imp {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         timeout: Option<Duration>,
+        use_fresh_session: bool,
     ) -> Result<(BufferedTaskGuard, oneshot::Receiver<Result<BufferedResponse, String>>), String> {
         let req = build_request(method, url, headers, body, timeout)?;
         let fallback_url = url.to_string();
@@ -263,24 +332,30 @@ mod imp {
 
         let handler = RcBlock::new(
             move |data: *mut NSData, resp: *mut NSURLResponse, err: *mut NSError| {
-                let result = if !err.is_null() {
-                    let err_ref = unsafe { &*err };
-                    Err(format_ns_error(err_ref))
-                } else if resp.is_null() {
-                    Err(String::from("NSURLSession returned neither response nor error"))
-                } else {
-                    let resp_ref = unsafe { &*resp };
-                    match parse_response_head(resp_ref, &fallback_url) {
-                        Ok(head) => {
-                            let bytes = if data.is_null() {
-                                Vec::new()
-                            } else {
-                                unsafe { &*data }.to_vec()
-                            };
-                            Ok(BufferedResponse { head, body: bytes })
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    if !err.is_null() {
+                        let err_ref = unsafe { &*err };
+                        Err(format_ns_error(err_ref))
+                    } else if resp.is_null() {
+                        Err(String::from("NSURLSession returned neither response nor error"))
+                    } else {
+                        let resp_ref = unsafe { &*resp };
+                        match parse_response_head(resp_ref, &fallback_url) {
+                            Ok(head) => {
+                                let bytes = if data.is_null() {
+                                    Vec::new()
+                                } else {
+                                    nsdata_to_vec_safe(unsafe { &*data })
+                                };
+                                Ok(BufferedResponse { head, body: bytes })
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
+                }));
+                let result = match outcome {
+                    Ok(res) => res,
+                    Err(_) => Err(String::from("NSURLSession 回调发生内部异常")),
                 };
                 if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = sender.send(result);
@@ -288,8 +363,17 @@ mod imp {
             },
         );
 
-        let task = unsafe { shared_session().dataTaskWithRequest_completionHandler(&req, &handler) };
+        let owned_session = if use_fresh_session {
+            Some(fresh_buffered_session(timeout))
+        } else {
+            None
+        };
+        let session_ref: &NSURLSession = owned_session
+            .as_deref()
+            .unwrap_or_else(|| &**shared_session());
+        let task = unsafe { session_ref.dataTaskWithRequest_completionHandler(&req, &handler) };
         let guard = BufferedTaskGuard {
+            owned_session,
             task: task.clone(),
             disarmed: false,
         };
@@ -298,7 +382,8 @@ mod imp {
     }
 
     /// Execute an HTTP(S) request and buffer the complete response body in memory.
-    /// Retries once on transient cellular handoff drops (NSURLErrorNetworkConnectionLost / TimedOut).
+    /// Automatically retries on transient watchOS network-switch errors using a
+    /// fresh ephemeral `NSURLSession` to bypass stale Wi-Fi/Cellular socket pools.
     pub async fn send_buffered(
         method: &str,
         url: &str,
@@ -306,30 +391,58 @@ mod imp {
         body: Option<&[u8]>,
         timeout: Option<Duration>,
     ) -> Result<BufferedResponse, String> {
-        for attempt in 0..2 {
-            let (mut guard, rx) = start_buffered(method, url, headers, body, timeout)?;
-            let outcome = rx
-                .await
-                .map_err(|_| String::from("NSURLSession completion channel closed"))?;
-            guard.disarmed = true;
+        let mut last_err = String::from("网络请求失败");
+        let hard_timeout = timeout
+            .map(|t| t.saturating_add(Duration::from_secs(8)).min(BUFFERED_HARD_TIMEOUT))
+            .unwrap_or(BUFFERED_HARD_TIMEOUT);
+
+        for attempt in 0..=RETRY_DELAYS_MS.len() {
+            let use_fresh = attempt > 0;
+            let (mut guard, rx) =
+                start_buffered(method, url, headers, body, timeout, use_fresh)?;
+            let outcome = match tokio::time::timeout(hard_timeout, rx).await {
+                Ok(Ok(res)) => {
+                    guard.disarmed = true;
+                    res
+                }
+                Ok(Err(_)) => Err(String::from("网络连接已中断（code -1005）")),
+                Err(_) => Err(String::from("网络请求超时（code -1001）")),
+            };
             match outcome {
                 Ok(resp) => return Ok(resp),
-                Err(err)
-                    if attempt == 0
-                        && (err.contains("code -1005") || err.contains("code -1001")) =>
-                {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                Err(err) => {
+                    if is_cancelled_error(&err) {
+                        return Err(err);
+                    }
+                    last_err = err;
+                    if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt)
+                        && is_transient_network_error(&last_err)
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(last_err);
                 }
-                Err(err) => return Err(err),
             }
         }
-        unreachable!()
+        Err(last_err)
     }
 
     struct StreamIvars {
         fallback_url: String,
         head_tx: Mutex<Option<oneshot::Sender<Result<ResponseHead, String>>>>,
         chunk_tx: Mutex<Option<mpsc::UnboundedSender<Result<Vec<u8>, String>>>>,
+    }
+
+    impl StreamIvars {
+        fn finish_with_error(&self, msg: String) {
+            if let Some(tx) = self.head_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = tx.send(Err(msg.clone()));
+            }
+            if let Some(tx) = self.chunk_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = tx.send(Err(msg));
+            }
+        }
     }
 
     define_class!(
@@ -339,7 +452,21 @@ mod imp {
 
         unsafe impl NSObjectProtocol for StreamDelegate {}
 
-        unsafe impl NSURLSessionDelegate for StreamDelegate {}
+        unsafe impl NSURLSessionDelegate for StreamDelegate {
+            #[unsafe(method(URLSession:didBecomeInvalidWithError:))]
+            fn __did_become_invalid(
+                &self,
+                _session: &NSURLSession,
+                error: Option<&NSError>,
+            ) {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let msg = error
+                        .map(format_ns_error)
+                        .unwrap_or_else(|| String::from("网络会话已重置（code -1005）"));
+                    self.ivars().finish_with_error(msg);
+                }));
+            }
+        }
 
         unsafe impl NSURLSessionTaskDelegate for StreamDelegate {
             #[unsafe(method(URLSession:task:didCompleteWithError:))]
@@ -349,23 +476,19 @@ mod imp {
                 _task: &NSURLSessionTask,
                 error: Option<&NSError>,
             ) {
-                let ivars = self.ivars();
-                if let Some(err) = error {
-                    let msg = format_ns_error(err);
-                    if let Some(tx) = ivars.head_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        let _ = tx.send(Err(msg.clone()));
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let ivars = self.ivars();
+                    if let Some(err) = error {
+                        ivars.finish_with_error(format_ns_error(err));
+                    } else {
+                        if let Some(tx) = ivars.head_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            let _ = tx.send(Err(String::from("stream ended before HTTP response headers")));
+                        }
+                        // Dropping the sender signals EOF cleanly to `rx.recv().await`.
+                        let _ = ivars.chunk_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
                     }
-                    if let Some(tx) = ivars.chunk_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        let _ = tx.send(Err(msg));
-                    }
-                } else {
-                    if let Some(tx) = ivars.head_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        let _ = tx.send(Err(String::from("stream ended before HTTP response headers")));
-                    }
-                    // Dropping the sender signals EOF cleanly to `rx.recv().await`.
-                    let _ = ivars.chunk_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-                }
-                session.finishTasksAndInvalidate();
+                    session.finishTasksAndInvalidate();
+                }));
             }
         }
 
@@ -378,18 +501,23 @@ mod imp {
                 response: &NSURLResponse,
                 completion_handler: &DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
             ) {
-                let ivars = self.ivars();
-                let parsed = parse_response_head(response, &ivars.fallback_url);
-                let allow = parsed.is_ok();
-                if let Some(tx) = ivars.head_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = tx.send(parsed);
-                }
-                let disp = if allow {
-                    NSURLSessionResponseDisposition::Allow
-                } else {
-                    NSURLSessionResponseDisposition::Cancel
-                };
-                completion_handler.call((disp,));
+                let disp = catch_unwind(AssertUnwindSafe(|| {
+                    let ivars = self.ivars();
+                    let parsed = parse_response_head(response, &ivars.fallback_url);
+                    let allow = parsed.is_ok();
+                    if let Some(tx) = ivars.head_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(parsed);
+                    }
+                    if allow {
+                        NSURLSessionResponseDisposition::Allow
+                    } else {
+                        NSURLSessionResponseDisposition::Cancel
+                    }
+                }))
+                .unwrap_or(NSURLSessionResponseDisposition::Cancel);
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    completion_handler.call((disp,));
+                }));
             }
 
             #[unsafe(method(URLSession:dataTask:didReceiveData:))]
@@ -399,22 +527,24 @@ mod imp {
                 data_task: &NSURLSessionDataTask,
                 data: &NSData,
             ) {
-                let bytes = data.to_vec();
-                if bytes.is_empty() {
-                    return;
-                }
-                let ivars = self.ivars();
-                let keep_going = {
-                    let guard = ivars.chunk_tx.lock().unwrap_or_else(|e| e.into_inner());
-                    match guard.as_ref() {
-                        Some(tx) => tx.send(Ok(bytes)).is_ok(),
-                        None => false,
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let bytes = nsdata_to_vec_safe(data);
+                    if bytes.is_empty() {
+                        return;
                     }
-                };
-                if !keep_going {
-                    data_task.cancel();
-                    session.invalidateAndCancel();
-                }
+                    let ivars = self.ivars();
+                    let keep_going = {
+                        let guard = ivars.chunk_tx.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.as_ref() {
+                            Some(tx) => tx.send(Ok(bytes)).is_ok(),
+                            None => false,
+                        }
+                    };
+                    if !keep_going {
+                        data_task.cancel();
+                        session.invalidateAndCancel();
+                    }
+                }));
             }
         }
     );
@@ -449,7 +579,7 @@ mod imp {
         String,
     > {
         let req = build_request(method, url, headers, body, timeout)?;
-        let config = make_session_config(timeout.or(Some(Duration::from_secs(30))), 600.0);
+        let config = make_session_config(timeout.or(Some(Duration::from_secs(24))), 360.0);
 
         let (head_tx, head_rx) = oneshot::channel::<Result<ResponseHead, String>>();
         let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
@@ -470,6 +600,8 @@ mod imp {
     }
 
     /// Execute an HTTP(S) request and stream response chunks as they arrive.
+    /// Automatically retries initial connection establishment on transient
+    /// watchOS network-switch errors with a fresh ephemeral session each time.
     pub async fn send_streaming(
         method: &str,
         url: &str,
@@ -477,18 +609,70 @@ mod imp {
         body: Option<&[u8]>,
         timeout: Option<Duration>,
     ) -> Result<StreamingResponse, String> {
-        let (guard, head_rx, chunk_rx) = start_streaming(method, url, headers, body, timeout)?;
-        let head = head_rx
-            .await
-            .map_err(|_| String::from("NSURLSession stream closed before response headers"))??;
+        let mut last_err = String::from("网络流连接失败");
+        let hard_timeout = timeout
+            .map(|t| t.saturating_add(Duration::from_secs(8)).min(STREAM_HEAD_HARD_TIMEOUT))
+            .unwrap_or(STREAM_HEAD_HARD_TIMEOUT);
 
-        Ok(StreamingResponse {
-            head,
-            rx: chunk_rx,
-            guard,
-        })
+        for attempt in 0..=RETRY_DELAYS_MS.len() {
+            let (guard, head_rx, chunk_rx) =
+                start_streaming(method, url, headers, body, timeout)?;
+            let head_res = match tokio::time::timeout(hard_timeout, head_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(String::from("网络流在响应前中断（code -1005）")),
+                Err(_) => Err(String::from("网络流连接超时（code -1001）")),
+            };
+            match head_res {
+                Ok(head) => {
+                    return Ok(StreamingResponse {
+                        head,
+                        rx: chunk_rx,
+                        guard,
+                    });
+                }
+                Err(err) => {
+                    drop(guard);
+                    if is_cancelled_error(&err) {
+                        return Err(err);
+                    }
+                    last_err = err;
+                    if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt)
+                        && is_transient_network_error(&last_err)
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
     }
 }
 
 #[cfg(target_os = "watchos")]
 pub use imp::{BufferedResponse, ResponseHead, StreamingResponse, send_buffered, send_streaming};
+
+#[cfg(test)]
+mod tests {
+    use super::{is_cancelled_error, is_transient_network_error};
+
+    #[test]
+    fn classifies_watchos_network_switch_errors_correctly() {
+        for err in [
+            "The network connection was lost. (NSURLErrorDomain code -1005)",
+            "The request timed out. (NSURLErrorDomain code -1001)",
+            "The Internet connection appears to be offline. (NSURLErrorDomain code -1009)",
+            "A server with the specified hostname could not be found. (NSURLErrorDomain code -1003)",
+            "Could not connect to the server. (NSURLErrorDomain code -1004)",
+            "A data connection is not currently allowed. (NSURLErrorDomain code -1020)",
+            "An SSL error has occurred (NSURLErrorDomain code -1200)",
+        ] {
+            assert!(is_transient_network_error(err), "expected transient: {err}");
+            assert!(!is_cancelled_error(err));
+        }
+        assert!(is_cancelled_error("cancelled (NSURLErrorDomain code -999)"));
+        assert!(!is_transient_network_error("cancelled (NSURLErrorDomain code -999)"));
+        assert!(!is_transient_network_error("HTTP status 404 Not Found"));
+    }
+}

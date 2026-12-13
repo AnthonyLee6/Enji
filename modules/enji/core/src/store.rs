@@ -33,8 +33,16 @@ pub fn settings() -> serde_json::Value {
 }
 
 pub fn save_settings(settings: &serde_json::Value) {
-    let _ = fs::create_dir_all(dir());
-    let _ = fs::write(settings_path(), settings.to_string());
+    let dir = dir();
+    let _ = fs::create_dir_all(&dir);
+    let target = settings_path();
+    let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
+    if fs::write(&tmp, settings.to_string()).is_ok() {
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::write(&target, settings.to_string());
+            let _ = fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// Directory storing user-imported custom font files (`.ttf`, `.otf`, `.ttc`).

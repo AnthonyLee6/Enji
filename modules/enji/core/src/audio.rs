@@ -678,7 +678,12 @@ impl Output {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "watchos"
+)))]
 impl Output {
     fn release(&mut self) {}
     fn refresh_before_play(&mut self) {}
@@ -688,10 +693,19 @@ impl Output {
     fn can_suspend_on_output_error(&self) -> bool { false }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(target_os = "watchos")]
 impl Output {
-    fn rest(&self) {}
-    fn wake(&self) -> bool { true }
+    fn release(&mut self) {}
+    fn refresh_before_play(&mut self) {}
+    fn mark_missing(&mut self, _: bool) {}
+    fn set_seeking(&self, _: bool) {}
+    fn can_suspend_on_output_error(&self) -> bool { false }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "watchos")))]
+impl Output {
+    fn rest(&mut self) {}
+    fn wake(&mut self) -> bool { true }
 }
 
 #[cfg(not(any(
@@ -699,7 +713,8 @@ impl Output {
     target_os = "ios",
     target_os = "macos",
     target_os = "windows",
-    target_os = "linux"
+    target_os = "linux",
+    target_os = "watchos"
 )))]
 impl Output {
     fn mute(&self, _: bool) {}
@@ -880,6 +895,10 @@ impl Stream {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
     }
 
+    pub fn is_complete(&self) -> bool {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).receipt == Receipt::Complete
+    }
+
     fn reader(&self) -> Reader {
         Reader { stream: self.clone(), at: 0 }
     }
@@ -894,11 +913,17 @@ struct Reader {
     at: u64,
 }
 
+/// Maximum time a playback reader waits with zero incoming bytes before
+/// declaring a network stall so decoders and track-end logic can never hang.
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(25);
+
 impl Read for Reader {
     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
         if into.is_empty() { return Ok(0); }
         let (lock, arrived) = &*self.stream.inner;
         let mut buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stalled_since: Option<Instant> = None;
+        let mut last_have = buffer.data.len() as u64;
         loop {
             if buffer.cancelled {
                 return Ok(0);
@@ -914,7 +939,18 @@ impl Read for Reader {
             match buffer.receipt {
                 Receipt::Complete => return Ok(0),
                 Receipt::Failed => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Receipt::Receiving => {}
+                Receipt::Receiving => {
+                    if have != last_have {
+                        last_have = have;
+                        stalled_since = None;
+                    } else if stalled_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        >= STREAM_STALL_TIMEOUT
+                    {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                }
             }
             buffer = arrived.wait_timeout(buffer, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
         }
@@ -1147,17 +1183,27 @@ enum Command {
     Exclusive(bool),
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     RouteChanged,
+    #[cfg(target_os = "watchos")]
+    WatchAudioEvent,
     Stop,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Status {
+    /// Token of the track that `position` / `playing` / `active` belong to.
+    pub token: Option<u64>,
     /// Seconds into the song.
     pub position: f64,
     pub playing: bool,
+    /// True when the audio thread currently holds an active sink or suspended track.
+    pub active: bool,
     /// The song of this token has played to its end.
     pub ended: Option<u64>,
+    /// The song of this token was paused externally (e.g. AirPods pulled by iPhone).
+    pub external_pause: Option<u64>,
     pub error: Option<String>,
+    /// Token associated with `error` when tied to a specific track.
+    pub error_token: Option<u64>,
     /// The track whose sink actually opened (including while paused).
     pub gain_token: Option<u64>,
     /// Track gain applied in the signal path, before the user's independent volume.
@@ -1182,14 +1228,14 @@ impl Audio {
         let (commands, receive) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = status.clone();
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "watchos"))]
         let wake = commands.clone();
         let _ = std::thread::Builder::new()
             .name("enji-audio".into())
             .spawn(move || {
                 run(
                     receive,
-                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "watchos"))]
                     wake,
                     shared,
                     volume,
@@ -1234,12 +1280,14 @@ impl Audio {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).playing
     }
 
-    /// What the thread last reported; an ended song is reported once.
+    /// What the thread last reported; one-shot events are consumed once.
     pub fn status(&self) -> Status {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         let now = status.clone();
         status.ended = None;
+        status.external_pause = None;
         status.error = None;
+        status.error_token = None;
         now
     }
 }
@@ -1270,7 +1318,7 @@ struct Suspended {
     paused: bool,
 }
 
-fn seek_sink(output: &Output, sink: &Sink, at: Duration) {
+fn seek_sink(output: &Output, sink: &Sink, at: Duration) -> bool {
     struct SeekingGuard<'a>(&'a Output);
     impl Drop for SeekingGuard<'_> {
         fn drop(&mut self) {
@@ -1279,7 +1327,7 @@ fn seek_sink(output: &Output, sink: &Sink, at: Duration) {
     }
     output.set_seeking(true);
     let _guard = SeekingGuard(output);
-    let _ = sink.try_seek(at);
+    sink.try_seek(at).is_ok()
 }
 
 /// `stream` playing on `output` from its start. Choose the gain only after
@@ -1324,7 +1372,7 @@ fn restore_on(
     }
     if output.wake() {
         if need_seek && !output.is_broken() {
-            seek_sink(output, &sink, at);
+            let _ = seek_sink(output, &sink, at);
         }
         if paused {
             output.rest();
@@ -1338,9 +1386,37 @@ fn restore_on(
     Ok(sink)
 }
 
+/// Coalesce queued track switches so rapid Next/Previous taps skip superseded
+/// `Play`/`Stop` commands instead of blocking on stale decoders.
+fn coalesce_command(first: Command, commands: &mpsc::Receiver<Command>) -> Command {
+    let mut current = first;
+    if !matches!(current, Command::Play(_, _, _) | Command::Stop) {
+        return current;
+    }
+    while let Ok(next) = commands.try_recv() {
+        match next {
+            Command::Play(_, _, _) | Command::Stop => {
+                if let Command::Play(_, old_stream, _) = current {
+                    old_stream.cancel();
+                }
+                current = next;
+            }
+            // Drop stale pause/resume/seek that targeted the superseded track.
+            Command::Pause | Command::Resume | Command::Seek(_) => {}
+            other => {
+                // Keep non-track commands (volume/exclusive/route) only if we didn't overwrite Play.
+                if matches!(current, Command::Stop) {
+                    current = other;
+                }
+            }
+        }
+    }
+    current
+}
+
 fn run(
     commands: mpsc::Receiver<Command>,
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "watchos"))]
     wake: mpsc::Sender<Command>,
     status: Arc<Mutex<Status>>,
     mut volume: f32,
@@ -1349,7 +1425,21 @@ fn run(
     let report = |f: &dyn Fn(&mut Status)| f(&mut status.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let mut output = Output::open_desktop(wake);
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "watchos")]
+    let mut output = {
+        let wake_watch = wake.clone();
+        match Output::open_watch(move || {
+            let _ = wake_watch.send(Command::WatchAudioEvent);
+        }) {
+            Ok(found) => found,
+            Err(e) => {
+                let message = format!("没有可用的音频输出：{e}");
+                report(&|s| s.error = Some(message.clone()));
+                return;
+            }
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "watchos")))]
     let mut output = match Output::open() {
         Ok(found) => found,
         Err(e) => {
@@ -1370,23 +1460,48 @@ fn run(
     let mut looked = Instant::now();
     loop {
         let mut moving = false;
-        match commands.recv_timeout(Duration::from_millis(30)) {
+        let received = commands
+            .recv_timeout(Duration::from_millis(30))
+            .map(|cmd| coalesce_command(cmd, &commands));
+        match received {
             Ok(Command::Play(token, stream, requested)) => {
                 sink = None;
                 current = None;
                 song = None;
                 suspended = None;
                 gain_db = requested;
+                if stream.cancelled() {
+                    output.rest();
+                    continue;
+                }
                 output.refresh_before_play();
                 match start_with_pause(&mut output, &stream, volume, gain_db, false) {
                     Ok(next) => {
                         let woke = output.wake();
+                        #[cfg(target_os = "watchos")]
+                        let woke = if !woke {
+                            output.rebuild_engine().is_ok()
+                        } else {
+                            true
+                        };
                         sink = Some(next);
                         current = Some(token);
                         song = Some(stream);
                         output.mark_missing(false);
                         missing_since = None;
                         no_output_reported = false;
+                        #[cfg(target_os = "watchos")]
+                        if !woke {
+                            if let Some(active) = &sink {
+                                active.pause();
+                            }
+                            report(&|s| {
+                                s.external_pause = Some(token);
+                                s.error = Some("音频输出未就绪，请连接耳机后点击播放".to_string());
+                                s.error_token = Some(token);
+                            });
+                        }
+                        #[cfg(not(target_os = "watchos"))]
                         if !woke || output.is_broken() {
                             moving = output.moved();
                         }
@@ -1407,13 +1522,19 @@ fn run(
                                 s.error = Some(format!(
                                     "没有可用的音频输出，接入设备后将自动恢复：{message}"
                                 ));
+                                s.error_token = Some(token);
                             });
                         }
                     }
                     Err(err) => {
                         output.rest();
-                        let message = err.into_message();
-                        report(&|s| s.error = Some(message.clone()));
+                        if !stream.cancelled() {
+                            let message = err.into_message();
+                            report(&|s| {
+                                s.error = Some(message.clone());
+                                s.error_token = Some(token);
+                            });
+                        }
                     }
                 }
             }
@@ -1428,13 +1549,74 @@ fn run(
             Ok(Command::Resume) => {
                 if let Some(active) = &sink {
                     let woke = output.wake();
-                    active.play();
-                    if !woke || output.is_broken() {
-                        moving = output.moved();
+                    #[cfg(target_os = "watchos")]
+                    {
+                        if woke {
+                            active.play();
+                        } else if let Some(stream) = &song {
+                            let at = active.get_pos();
+                            drop(sink.take());
+                            match output
+                                .rebuild_engine()
+                                .map_err(StartError::Output)
+                                .and_then(|()| {
+                                    restore_on(&mut output, stream, volume, gain_db, at, false)
+                                }) {
+                                Ok(next) => {
+                                    sink = Some(next);
+                                }
+                                Err(_) => {
+                                    // Keep track paused at original position so user can retry cleanly.
+                                    suspended = Some(Suspended { at, paused: true });
+                                    report(&|s| {
+                                        s.external_pause = current;
+                                        s.error = Some("音频输出已断开，请连接 AirPods 后再点播放".to_string());
+                                        s.error_token = current;
+                                    });
+                                }
+                            }
+                        } else {
+                            active.pause();
+                            report(&|s| {
+                                s.external_pause = current;
+                                s.error = Some("音频输出未就绪，请重试播放".to_string());
+                                s.error_token = current;
+                            });
+                        }
+                    }
+                    #[cfg(not(target_os = "watchos"))]
+                    {
+                        active.play();
+                        if !woke || output.is_broken() {
+                            moving = output.moved();
+                        }
                     }
                 } else if let Some(saved) = &mut suspended {
-                    saved.paused = false;
-                    moving = output.moved();
+                    #[cfg(target_os = "watchos")]
+                    {
+                        if let Some(stream) = &song {
+                            let at = saved.at;
+                            if output.wake()
+                                && let Ok(next) =
+                                    restore_on(&mut output, stream, volume, gain_db, at, false)
+                            {
+                                sink = Some(next);
+                                suspended = None;
+                            } else {
+                                saved.paused = true;
+                                report(&|s| {
+                                    s.external_pause = current;
+                                    s.error = Some("无法恢复音频输出，请检查蓝牙耳机连接".to_string());
+                                    s.error_token = current;
+                                });
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "watchos"))]
+                    {
+                        saved.paused = false;
+                        moving = output.moved();
+                    }
                 }
             }
             Ok(Command::Seek(seconds)) => {
@@ -1444,8 +1626,21 @@ fn run(
                         let paused = active.is_paused();
                         drop(active);
                         output.release();
-                        suspended = Some(Suspended { at: target, paused });
-                        moving = true;
+                        #[cfg(target_os = "watchos")]
+                        {
+                            if let Some(stream) = &song
+                                && let Ok(next) = restore_on(&mut output, stream, volume, gain_db, target, paused)
+                            {
+                                sink = Some(next);
+                            } else {
+                                suspended = Some(Suspended { at: target, paused });
+                            }
+                        }
+                        #[cfg(not(target_os = "watchos"))]
+                        {
+                            suspended = Some(Suspended { at: target, paused });
+                            moving = true;
+                        }
                     } else {
                         // A seek waits for the output to read on.
                         let paused = active.is_paused();
@@ -1453,8 +1648,9 @@ fn run(
                             output.mute(true);
                         }
                         let woke = output.wake();
+                        let mut seek_ok = false;
                         if woke {
-                            seek_sink(&output, &active, target);
+                            seek_ok = seek_sink(&output, &active, target);
                             if paused {
                                 output.rest();
                             }
@@ -1462,9 +1658,23 @@ fn run(
                         if paused {
                             output.mute(false);
                         }
-                        sink = Some(active);
-                        if !woke || output.is_broken() {
-                            moving = output.moved();
+                        if !seek_ok
+                            && let Some(stream) = &song
+                        {
+                            drop(active);
+                            if let Ok(rebuilt) =
+                                restore_on(&mut output, stream, volume, gain_db, target, paused)
+                            {
+                                sink = Some(rebuilt);
+                            } else {
+                                suspended = Some(Suspended { at: target, paused: true });
+                            }
+                        } else {
+                            sink = Some(active);
+                            #[cfg(not(target_os = "watchos"))]
+                            if !woke || output.is_broken() {
+                                moving = output.moved();
+                            }
                         }
                     }
                 } else if let Some(saved) = &mut suspended {
@@ -1482,6 +1692,38 @@ fn run(
             Ok(Command::RouteChanged) => {
                 moving = output.moved();
             }
+            #[cfg(target_os = "watchos")]
+            Ok(Command::WatchAudioEvent) => {
+                if output.take_pause_request() {
+                    if let Some(active) = &sink {
+                        if !active.is_paused() {
+                            active.pause();
+                        }
+                        output.rest();
+                        report(&|s| {
+                            s.external_pause = current;
+                        });
+                    } else if let Some(saved) = &mut suspended {
+                        saved.paused = true;
+                        report(&|s| {
+                            s.external_pause = current;
+                        });
+                    }
+                } else if let Some(active) = &sink
+                    && !active.is_paused()
+                    && !output.is_interrupted()
+                    && output.is_broken()
+                {
+                    // Route/configuration changed while actively playing (e.g. sample rate shift or new device).
+                    if !output.wake() {
+                        active.pause();
+                        output.rest();
+                        report(&|s| {
+                            s.external_pause = current;
+                        });
+                    }
+                }
+            }
             Ok(Command::Stop) => {
                 if sink.take().is_some() {
                     output.rest();
@@ -1495,9 +1737,43 @@ fn run(
                 suspended = None;
                 missing_since = None;
                 no_output_reported = false;
+                report(&|s| {
+                    s.token = None;
+                    s.position = 0.0;
+                    s.playing = false;
+                    s.active = false;
+                });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        #[cfg(target_os = "watchos")]
+        {
+            if output.take_pause_request() {
+                if let Some(active) = &sink {
+                    if !active.is_paused() {
+                        active.pause();
+                    }
+                    output.rest();
+                    report(&|s| {
+                        s.external_pause = current;
+                    });
+                }
+            } else if let Some(active) = &sink
+                && !active.is_paused()
+                && !active.empty()
+                && !output.is_interrupted()
+                && !output.is_engine_running()
+            {
+                // Watchdog: AVAudioEngine stopped unexpectedly while sink thinks it is playing.
+                if !output.wake() {
+                    active.pause();
+                    output.rest();
+                    report(&|s| {
+                        s.external_pause = current;
+                    });
+                }
+            }
         }
         if looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();
@@ -1555,12 +1831,15 @@ fn run(
                             }
                         }
                         Err(err) => {
-                            current = None;
+                            let failed_token = current.take();
                             song = None;
                             suspended = None;
                             missing_since = None;
                             let message = err.into_message();
-                            report(&|s| s.error = Some(message.clone()));
+                            report(&|s| {
+                                s.error = Some(message.clone());
+                                s.error_token = failed_token;
+                            });
                         }
                     }
                 }
@@ -1578,15 +1857,23 @@ fn run(
         {
             let mut now = status.lock().unwrap_or_else(|e| e.into_inner());
             output.report(&mut now, current.is_some());
+            now.token = current;
+            now.active = sink.is_some() || suspended.is_some();
             match &sink {
                 Some(sink) => {
                     now.position = sink.get_pos().as_secs_f64();
-                    now.playing = !sink.is_paused() && !sink.empty();
+                    #[cfg(target_os = "watchos")]
+                    let engine_ok = output.is_engine_running();
+                    #[cfg(not(target_os = "watchos"))]
+                    let engine_ok = true;
+                    now.playing = !sink.is_paused() && !sink.empty() && engine_ok;
                     if sink.empty()
                         && !output.is_broken()
                         && let Some(token) = current.take()
                     {
                         now.ended = Some(token);
+                        now.playing = false;
+                        now.active = false;
                         song = None;
                         suspended = None;
                         ended = true;

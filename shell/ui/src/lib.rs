@@ -133,6 +133,11 @@ style! {
         background: fill.subtle,
         corner: 14,
     }
+    // The watch's playing page: pure black, so the OLED panel stays dark
+    // however bright the artwork is.
+    Stack.watch_black {
+        background: color(light: "#000000", dark: "#000000"),
+    }
     Stack.placeholder {
         background: fill.subtle,
         corner: 8,
@@ -376,7 +381,7 @@ pub fn main_window(
             // under the title bar too, washed so the pages stay easy to read;
             // hidden while the playing sheet covers the whole window.
             if let Some(song) = app.current {
-                if app.backdrop && !(app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram)) && (!draft.now || window.tv || window.watch) && (!window.watch || nav.page == Page::Playing) {
+                if app.backdrop && !(app.low_power == LowPowerMode::On || (app.low_power == LowPowerMode::Auto && window.low_ram)) && (!draft.now || window.tv || window.watch) {
                     Stack(under_bars: true) {
                         Canvas(label: song.name) {
                             Shape(kind: rect, fill: surface.canvas)
@@ -529,7 +534,8 @@ pub fn desktop_shell(
 }
 
 /// The pages in tabs, the playing song in a small player over them, and
-/// what modules put at the top trailing corner, such as search.
+/// what modules put at the top trailing corner, such as search. On an
+/// iPhone there are no pages at all: the app is the watch's settings page.
 #[component]
 pub fn phone_shell(
     app: enji::Client,
@@ -537,16 +543,20 @@ pub fn phone_shell(
 ) -> impl View {
     ui! {
         Stack(align: top_trailing) {
-            Tabs(id: phone_tabs, selection: nav.page, fallback: Page::Library, bar: floating) {
-                Pages(slot: main)
-                Tab(value: Page::Library, label: tr! { "zh-Hans" => "我的", "en" => "Mine" }, icon: "music.note.list") {
-                    page_view(app: app, page: Page::Library)
-                }
-                Tab(value: Page::Settings, label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, icon: "gearshape") {
-                    page_view(app: app, page: Page::Settings)
-                }
-                TabAccessory {
-                    mini_player(app: app)
+            if app.ios {
+                ios_watch_home(app: app)
+            } else {
+                Tabs(id: phone_tabs, selection: nav.page, fallback: Page::Library, bar: floating) {
+                    Pages(slot: main)
+                    Tab(value: Page::Library, label: tr! { "zh-Hans" => "我的", "en" => "Mine" }, icon: "music.note.list") {
+                        page_view(app: app, page: Page::Library)
+                    }
+                    Tab(value: Page::Settings, label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, icon: "gearshape") {
+                        page_view(app: app, page: Page::Settings)
+                    }
+                    TabAccessory {
+                        mini_player(app: app)
+                    }
                 }
             }
             Column(padding_x: 16, padding_y: 12) {

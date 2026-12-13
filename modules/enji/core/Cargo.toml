@@ -44,11 +44,25 @@ libloading = "0.8.9"
 # iOS stops its RemoteIO output unit whenever playback pauses so the system
 # Now Playing controls and Dynamic Island reflect the paused state.
 [target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "NSDictionary",
+    "NSError",
+    "NSObject",
+    "NSString",
+    "block2",
+] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = [
     "std",
     "AVAudioSession",
     "AVAudioSessionTypes",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Apple Watch has no AudioToolbox; AVAudioEngine pulls samples from rodio's mixer.
 # watchOS blocks BSD sockets on physical hardware (TN3135); route HTTP via NSURLSession.
@@ -59,7 +73,18 @@ objc2 = "0.6"
 serde = "1"
 serde_urlencoded = "0.7"
 watchos-http.workspace = true
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "alloc",
+    "NSDictionary",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSValue",
+    "block2",
+] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = [
     "std",
     "AVAudioEngine",

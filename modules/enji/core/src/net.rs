@@ -23,16 +23,16 @@ const MINI_OPEN_GRACE: Duration = Duration::from_millis(800);
 use normalization::{Normalization, SourceLevel};
 use crate::{
     audio::{self, loudness, Audio, Stream},
-    convert, downloads,
+    audio_cache, convert, downloads,
     listens,
     local, lyrics, plugins, resume,
     shuffle::Shuffle,
-    store, together, update,
+    store, together, update, watch_link,
 };
 use bern::{media::MediaSource, wake::Waker};
 use enji_kit::{list, renumbered};
 use enji_protocol::enji::{
-    Appearance, CloseAction, CustomFont, DesktopLyricEffect, Detail, Download, Folder, ListenYear,
+    self, Appearance, CacheLimit, CloseAction, CustomFont, DesktopLyricEffect, Detail, Download, Folder, ListenYear,
     Login, LowPowerMode, LyricAlign, LyricLine, LyricMetrics, LyricSize, Medal, MiniQueueRow,
     MiniWindowTheme, Offer, Panel, PlayMode, Played, Playlist, Plugin, Profile, Quality, Song,
     SongOrder, Source, State, TogetherUser, TopRange, User,
@@ -84,6 +84,19 @@ pub enum Job {
     CommentsLoaded { song: i64, generation: u64, page: u32, result: Result<Value, String> },
     DetailsLoaded { song: i64, generation: u64, album: Value, artist: Value },
     SetQuality(Quality),
+    SetCacheLimit(CacheLimit),
+    ClearCache,
+    /// A cache pass ran; its snapshot updates the usage shown in settings.
+    CacheMeasured(audio_cache::CacheSnapshot),
+    /// A whole song was just cached: trim once, not often.
+    PruneCache,
+    /// The phone's configuration push came back.
+    WatchSynced(Result<String, String>),
+    /// The watch's cache listing came back: rows and a readable total.
+    WatchCache(Vec<enji::WatchCacheRow>, String),
+    PushWatchConfig,
+    LoadWatchCache,
+    DeleteWatchCache(String),
     SetOrder(SongOrder),
     SetOrderReversed(bool),
     SetShowPlays(bool),
@@ -508,6 +521,7 @@ fn state_from_settings(saved: &Value) -> State {
         fm_on_start: saved["fm_on_start"].as_bool().unwrap_or(false),
         fm_opened: 0,
         android: cfg!(target_os = "android"),
+        ios: cfg!(target_os = "ios"),
         windows: cfg!(target_os = "windows"),
         usb_exclusive: saved["usb_exclusive"].as_bool().unwrap_or(false),
         usb_available: crate::audio::exclusive_available(),
@@ -529,6 +543,21 @@ fn state_from_settings(saved: &Value) -> State {
             "Hires" => Quality::Hires,
             _ => Quality::Exhigh,
         },
+        cache_limit: audio_cache::parse_limit(pick("cache_limit").as_str()),
+        cache_usage: String::new(),
+        cache_limit_text: String::new(),
+        watch_supported: {
+            #[cfg(target_os = "ios")]
+            let supported = watch_link::supported();
+            #[cfg(not(target_os = "ios"))]
+            let supported = false;
+            supported
+        },
+        watch_syncing: false,
+        watch_cache_loading: false,
+        watch_cache_used: String::new(),
+        watch_cache_rows: Vec::new(),
+        has_watch_cache_rows: false,
         show_translation: saved["show_translation"].as_bool().unwrap_or(true),
         show_furigana: saved["show_furigana"].as_bool().unwrap_or(true),
         lyric_size: parse_lyric_size(&pick("lyric_size")),
@@ -623,6 +652,11 @@ fn state_from_settings(saved: &Value) -> State {
     };
     let mut state = state;
     sync_mini_derived(&mut state);
+    // One read-only pass over the cache directories at launch; nothing is
+    // evicted here, so opening the app stays cheap.
+    let snapshot = audio_cache::measure(&state.cache_limit);
+    state.cache_usage = snapshot.usage_text();
+    state.cache_limit_text = snapshot.limit_text();
     state
 }
 
@@ -806,6 +840,7 @@ fn settings_value(state: &State) -> Value {
     set("loudness_provider", json!(state.loudness_provider));
     set("mode", json!(format!("{:?}", state.mode)));
     set("quality", json!(format!("{:?}", state.quality)));
+    set("cache_limit", json!(audio_cache::limit_key(&state.cache_limit)));
     set("show_translation", json!(state.show_translation));
     set("show_furigana", json!(state.show_furigana));
     set("lyric_size", json!(format!("{:?}", state.lyric_size)));
@@ -944,6 +979,74 @@ fn level(quality: Quality) -> &'static str {
         Quality::Lossless => "lossless",
         Quality::Hires => "hires",
     }
+}
+
+/// Play a whole cached file on the watch: push it into a stream the way the
+/// network would, without touching the network. `false` when the file cannot
+/// be read, so the caller fetches the song instead.
+#[cfg(target_os = "watchos")]
+fn start_cached(
+    path: &std::path::Path,
+    token: u64,
+    jobs: &mpsc::UnboundedSender<Job>,
+) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else { return false; };
+    let len = file.metadata().ok().map(|m| m.len()).filter(|&len| len > 0);
+    let stream = Stream::new(len);
+    let _ = jobs.send(Job::Ready { token, stream: stream.clone(), preview: false, lines: Vec::new(), format: String::new() });
+    let jobs = jobs.clone();
+    std::thread::spawn(move || {
+        let mut chunk = vec![0u8; 256 * 1024];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => {
+                    stream.finish();
+                    let _ = jobs.send(Job::SourceComplete { token, stream });
+                    break;
+                }
+                Ok(n) if !stream.cancelled() => stream.push(&chunk[..n]),
+                Ok(_) | Err(_) => {
+                    stream.fail();
+                    let _ = jobs.send(Job::SourceIncomplete { token });
+                    break;
+                }
+            }
+        }
+    });
+    true
+}
+
+/// The watch's cache listing, read as rows for the phone and a total.
+fn parse_watch_cache(reply: String) -> Result<(Vec<enji::WatchCacheRow>, String), String> {
+    let body: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+    if body["error"].as_str().is_some() {
+        return Err(String::from("手表没有返回缓存信息"));
+    }
+    let mut rows = Vec::new();
+    for row in body["rows"].as_array().unwrap_or(&Vec::new()) {
+        let key = row["key"].as_str().unwrap_or("").to_string();
+        if key.is_empty() {
+            continue;
+        }
+        // `s{id}_{quality}`: read it back so the phone shows a song, not a key.
+        let key_text = key.trim_start_matches('s').to_string();
+        let (id, tag) = key_text.split_once('_').unwrap_or((&key_text, ""));
+        let quality_label = match tag {
+            "standard" => "标准",
+            "higher" => "较高",
+            "exhigh" => "极高",
+            "lossless" => "无损",
+            "hires" => "Hi-Res",
+            _ => "歌曲",
+        };
+        rows.push(enji::WatchCacheRow {
+            key,
+            label: format!("歌曲 {id} · {quality_label}"),
+            size: audio_cache::format_bytes(row["bytes"].as_u64().unwrap_or(0)),
+        });
+    }
+    let used = audio_cache::format_bytes(body["used"].as_u64().unwrap_or(0));
+    Ok((rows, used))
 }
 
 /// Writes the shared state and wakes the engine.
@@ -1150,6 +1253,11 @@ struct Worker {
     room_song_ended: Option<Instant>,
     /// A playlist to play once its songs arrive.
     play_opened: Option<i64>,
+    /// The `(song, quality)` key of the audio playing now, so cache eviction
+    /// and the phone's cleanup never delete it.
+    playing_key: Option<String>,
+    /// The last automatic cache prune, so trimming never runs often.
+    last_prune: Option<Instant>,
     /// The songs the modules list: today's songs, what a search found in
     /// NetEase and in the local music.
     daily: Vec<Song>,
@@ -1550,6 +1658,8 @@ pub async fn run(
         room_pending: None,
         room_song_ended: None,
         play_opened: None,
+        playing_key: None,
+        last_prune: None,
         daily: Vec::new(),
         results: Vec::new(),
         local_results: Vec::new(),
@@ -2110,6 +2220,100 @@ impl Worker {
                 s.quality = quality;
                 save_settings(s);
             }),
+            Job::SetCacheLimit(limit) => {
+                self.shared.update(|s| {
+                    s.cache_limit = limit;
+                    save_settings(s);
+                });
+                self.prune_cache(true);
+            }
+            Job::ClearCache => {
+                let jobs = self.jobs.clone();
+                let limit = self.shared.read(|s| s.cache_limit.clone());
+                let protected = self.playing_key.clone();
+                // Disk work stays off the worker thread; the result refreshes
+                // the usage text the settings page shows.
+                let _ = tokio::task::spawn_blocking(move || {
+                    let snap = audio_cache::clear_unprotected(&limit, protected.as_deref());
+                    let _ = jobs.send(Job::CacheMeasured(snap));
+                });
+            }
+            Job::CacheMeasured(snapshot) => self.shared.update(|s| {
+                s.cache_usage = snapshot.usage_text();
+                s.cache_limit_text = snapshot.limit_text();
+            }),
+            Job::PruneCache => self.prune_cache(false),
+            Job::PushWatchConfig => {
+                let cookie = store::cookie().unwrap_or_default();
+                let (quality, report, loudness) = self.shared.read(|s| {
+                    (s.quality.clone(), s.report_listening, s.loudness_enabled)
+                });
+                let payload = json!({
+                    "kind": "config",
+                    "config": {
+                        "cookie": cookie,
+                        "quality": format!("{quality:?}"),
+                        "report_listening": report,
+                        "loudness_enabled": loudness,
+                    }
+                });
+                self.shared.update(|s| s.watch_syncing = true);
+                let jobs = self.jobs.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let outcome = watch_link::push_context(&payload.to_string())
+                        .map(|_| String::from("设置已同步到手表，打开手表上的 Enji 即可生效"))
+                        .map_err(String::from);
+                    let _ = jobs.send(Job::WatchSynced(outcome));
+                });
+            }
+            Job::WatchSynced(Ok(message)) => {
+                self.shared.update(|s| s.watch_syncing = false);
+                self.shared.tell(message);
+            }
+            Job::WatchSynced(Err(message)) => {
+                self.shared.update(|s| s.watch_syncing = false);
+                self.shared.fail(message);
+            }
+            Job::LoadWatchCache => {
+                if self.shared.read(|s| s.watch_cache_loading) {
+                    return;
+                }
+                self.shared.update(|s| s.watch_cache_loading = true);
+                let jobs = self.jobs.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let (rows, used) = watch_link::send_request(r#"{"kind":"cache_list"}"#, Duration::from_secs(10))
+                        .and_then(parse_watch_cache)
+                        .unwrap_or_default();
+                    let _ = jobs.send(Job::WatchCache(rows, used));
+                });
+            }
+            Job::WatchCache(rows, used) => self.shared.update(|s| {
+                s.watch_cache_loading = false;
+                s.watch_cache_rows = rows;
+                s.watch_cache_used = used;
+                s.has_watch_cache_rows = !s.watch_cache_rows.is_empty();
+            }),
+            Job::DeleteWatchCache(keys) => {
+                let request = if keys == "all" {
+                    json!({"kind": "cache_delete", "all": true}).to_string()
+                } else {
+                    let list: Vec<&str> = keys.split(',').filter(|key| !key.is_empty()).collect();
+                    json!({"kind": "cache_delete", "keys": list}).to_string()
+                };
+                let jobs = self.jobs.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let outcome = watch_link::send_request(&request, Duration::from_secs(10));
+                    match outcome {
+                        Ok(_) => {
+                            let _ = jobs.send(Job::WatchSynced(Ok(String::from("手表缓存已清理"))));
+                            let _ = jobs.send(Job::LoadWatchCache);
+                        }
+                        Err(message) => {
+                            let _ = jobs.send(Job::WatchSynced(Err(message)));
+                        }
+                    }
+                });
+            }
             Job::SetTranslation(shown) => self.shared.update(|s| {
                 s.show_translation = shown;
                 save_settings(s);
@@ -3226,6 +3430,13 @@ impl Worker {
                 }
                 self.failures = 0;
                 self.paused = false;
+                // Remember which cached file is playing so eviction and the
+                // phone's cleanup keep it.
+                let quality_now = self.shared.read(|s| s.quality.clone());
+                let playing_id = self.queue.get(self.at).map_or(0, |song| song.id);
+                self.playing_key = (playing_id > 0)
+                    .then(|| audio_cache::cache_key(playing_id, &quality_now));
+                audio_cache::set_playing_marker(self.playing_key.as_deref());
                 self.stream = Some(stream.clone());
                 let gain = self.shared.read(|s| self.normalization.gain_for_play(s.loudness_enabled, &s.loudness_provider));
                 self.audio.play(token, stream, gain);
@@ -3290,6 +3501,63 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// What the counterpart has for us: on the watch, the configuration the
+    /// phone pushed; on the phone, just keep the session alive.
+    #[cfg(any(target_os = "watchos", target_os = "ios"))]
+    fn watch_link_tick(&mut self) {
+        watch_link::activate();
+        #[cfg(target_os = "watchos")]
+        while let Some(payload) = watch_link::take_pending() {
+            self.apply_watch_config(&payload);
+        }
+    }
+
+    /// Configuration pushed from the phone: sign in with its cookie and
+    /// take its sound quality and playback switches.
+    #[cfg(target_os = "watchos")]
+    fn apply_watch_config(&mut self, payload: &str) {
+        let config: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+        if config["cookie"].as_str().is_some_and(|cookie| cookie.contains("MUSIC_U=")) {
+            let cookie = config["cookie"].as_str().unwrap_or("").to_string();
+            self.handle(Job::SignedIn(cookie));
+        }
+        let quality = match config["quality"].as_str() {
+            Some("Standard") => Some(Quality::Standard),
+            Some("Higher") => Some(Quality::Higher),
+            Some("Lossless") => Some(Quality::Lossless),
+            Some("Hires") => Some(Quality::Hires),
+            Some("Exhigh") => Some(Quality::Exhigh),
+            _ => None,
+        };
+        if let Some(quality) = quality {
+            self.handle(Job::SetQuality(quality));
+        }
+        if let Some(report) = config["report_listening"].as_bool() {
+            self.handle(Job::SetReportListening(report));
+        }
+        if let Some(loudness) = config["loudness_enabled"].as_bool() {
+            self.handle(Job::SetLoudnessEnabled(loudness));
+        }
+        self.shared.tell("已从手机同步设置");
+    }
+
+    /// Trim the cache back under its cap, off the worker thread. Runs at
+    /// most once every few minutes unless `force` (a change of the cap, or
+    /// the user asking for a clean-up).
+    fn prune_cache(&mut self, force: bool) {
+        if !force && self.last_prune.is_some_and(|at| at.elapsed() < audio_cache::AUTO_PRUNE_MIN_GAP) {
+            return;
+        }
+        self.last_prune = Some(Instant::now());
+        let jobs = self.jobs.clone();
+        let limit = self.shared.read(|s| s.cache_limit.clone());
+        let protected = self.playing_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let snap = audio_cache::enforce_limit(&limit, protected.as_deref());
+            let _ = jobs.send(Job::CacheMeasured(snap));
+        });
     }
 
     fn set_volume(&mut self, volume: f64) {
@@ -5768,9 +6036,18 @@ impl Worker {
             let _ = jobs.send(Job::Failed { token, message: "网易云音乐已在设置中关闭".into() });
             return;
         }
+        #[cfg_attr(target_os = "watchos", allow(unused_variables))]
         let by_word = self.shared.read(|s| s.word_lyrics);
+        #[cfg(target_os = "watchos")]
+        let cache_limit = self.shared.read(|s| s.cache_limit.clone());
         tokio::spawn(async move {
             let id = param(song.id);
+            // A complete copy of this song at this quality is already on the
+            // watch: play it from the disk and touch nothing on the network.
+            #[cfg(target_os = "watchos")]
+            if audio_cache::lookup_audio(song.id, &quality).is_some_and(|path| start_cached(&path, token, &jobs)) {
+                return;
+            }
             let url = async {
                 let r = song_url(&client, &song.name, &id, level(quality)).await?;
                 let data = &r.body["data"][0];
@@ -5787,10 +6064,17 @@ impl Worker {
                 });
                 Ok::<_, String>((url, preview, streamed(data), key))
             };
-            let lyric_query = Query::new().param("id", &id);
-            let lyric = client.lyric_new(&lyric_query);
-            let (url, lyric) = tokio::join!(url, lyric);
-            let lines = lyric.map(|r| lyrics::of_answer(&r.body, by_word)).unwrap_or_default();
+            // The watch has no lyrics page: it never asks for one.
+            #[cfg(target_os = "watchos")]
+            let (url, lines) = { let url = url.await; (url, Vec::new()) };
+            #[cfg(not(target_os = "watchos"))]
+            let (url, lines) = {
+                let lyric_query = Query::new().param("id", &id);
+                let lyric = client.lyric_new(&lyric_query);
+                let (url, lyric) = tokio::join!(url, lyric);
+                let lines = lyric.map(|r| lyrics::of_answer(&r.body, by_word)).unwrap_or_default();
+                (url, lines)
+            };
             let response = match url {
                 Ok((url, preview, format, key)) => match http.get(&url).send().await.and_then(|r| r.error_for_status()) {
                     Ok(response) => Ok((response, preview, format, key)),
@@ -5817,17 +6101,43 @@ impl Worker {
             }
             let stream = Stream::new(response.content_length());
             let _ = jobs.send(Job::Ready { token, stream: stream.clone(), preview, lines, format });
+            // Complete songs land in the watch's cache as they download, so a
+            // replay costs no network and no battery.
+            #[cfg(target_os = "watchos")]
+            let mut sink = if whole { audio_cache::begin_stream_cache(song.id, &quality) } else { None };
             loop {
                 match response.chunk().await {
-                    Ok(Some(chunk)) if !stream.cancelled() => stream.push(&chunk),
-                    Ok(Some(_)) => return,
+                    Ok(Some(chunk)) if !stream.cancelled() => {
+                        #[cfg(target_os = "watchos")]
+                        if let Some(sink) = &mut sink {
+                            sink.write(&chunk);
+                        }
+                        stream.push(&chunk);
+                    }
+                    Ok(Some(_)) => {
+                        #[cfg(target_os = "watchos")]
+                        drop(sink);
+                        return;
+                    }
                     Ok(None) => {
                         stream.finish();
-                        if whole { let _ = jobs.send(Job::SourceComplete { token, stream }); }
+                        if whole {
+                            #[cfg(target_os = "watchos")]
+                            {
+                                let cached = sink.map(|s| s.finish()).unwrap_or(false);
+                                if cached {
+                                    let _ = jobs.send(Job::CacheMeasured(audio_cache::measure(&cache_limit)));
+                                }
+                                let _ = jobs.send(Job::PruneCache);
+                            }
+                            let _ = jobs.send(Job::SourceComplete { token, stream });
+                        }
                         break;
                     }
                     Err(_) => {
                         stream.fail();
+                        #[cfg(target_os = "watchos")]
+                        drop(sink);
                         let _ = jobs.send(Job::SourceIncomplete { token });
                         break;
                     }
@@ -5838,8 +6148,7 @@ impl Worker {
 
     /// A song from a local folder: read from its file, with the lyrics that
     /// come with it, or else those of the same song on NetEase.
-    fn start_local(&mut self, song: Song) {
-        let (jobs, token) = (self.jobs.clone(), self.token);
+    fn start_local(&mut self, song: Song) {        let (jobs, token) = (self.jobs.clone(), self.token);
         let file = match local::open_audio(&song.file) {
             Ok(file) => file,
             Err(e) => {
@@ -6779,6 +7088,8 @@ impl Worker {
     /// Where the song is, its lyric line, and the next song when it ends.
     fn tick(&mut self) {
         self.sync_mini_window_open();
+        #[cfg(any(target_os = "watchos", target_os = "ios"))]
+        self.watch_link_tick();
         let ui_lang_now = bern::platform::ui_language();
         if ui_lang_now != self.ui_lang_observed {
             self.ui_lang_observed = ui_lang_now;
@@ -6864,6 +7175,18 @@ impl Worker {
         { self.tell_loudness(); }
         if let Some(message) = status.error {
             self.shared.fail(message);
+        }
+        // The system, AirPods or the phone took the audio away: the player
+        // says paused, exactly as it now is, until the user plays again.
+        if status.external_pause == Some(self.token) && !self.paused {
+            self.paused = true;
+            self.position = status.position;
+            self.resume.place(self.at, status.position);
+            self.shared.update(|s| {
+                s.playing = false;
+            });
+            self.show_now_playing(None);
+            self.tell_playback();
         }
         if self.shared.read(|s| (s.usb_plugged, s.usb_refused, &s.usb_format) != (status.usb_plugged, status.usb_refused, &status.usb_format)) {
             self.shared.update(|s| {

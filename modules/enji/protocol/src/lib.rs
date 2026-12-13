@@ -211,6 +211,15 @@ pub mod enji {
         Hires,
     }
 
+    /// Maximum disk cache budget for offline/repeat playback and covers.
+    #[value]
+    pub enum CacheLimit {
+        #[label(tr! { "zh-Hans" => "5 GB", "en" => "5 GB" })]
+        Gb5,
+        #[label(tr! { "zh-Hans" => "8 GB", "en" => "8 GB" })]
+        Gb8,
+    }
+
     /// What closing the window does, where the system has a place to stay.
     #[value]
     pub enum CloseAction {
@@ -544,6 +553,19 @@ pub mod enji {
         #[content]
         pub name: String,
         pub avatar: MediaSource,
+    }
+
+    /// One track in the Apple Watch's cache, listed on the phone so it can
+    /// be cleaned there instead of on the small screen.
+    #[value]
+    pub struct WatchCacheRow {
+        /// The `(song, quality)` key the watch knows it by.
+        #[content]
+        pub key: String,
+        #[content]
+        pub label: String,
+        #[content]
+        pub size: String,
     }
 
     /// A plugin the plugin market lists.
@@ -987,6 +1009,8 @@ pub mod enji {
         pub fm_opened: i64,
         /// This is Android, whose tablets have a bar across the bottom.
         pub android: bool,
+        /// This is an iPhone, whose app is the watch's settings page.
+        pub ios: bool,
         /// This is Windows, whose icon buttons keep room around the icon.
         pub windows: bool,
         /// A USB DAC plays each song alone, at the song's own rate.
@@ -1017,6 +1041,27 @@ pub mod enji {
         /// The link that invites someone to the room.
         pub together_link: String,
         pub quality: Quality,
+        /// Maximum disk cache size (`5 GB` or `8 GB`).
+        pub cache_limit: CacheLimit,
+        /// Human-readable current disk cache usage (e.g. `128 MB`).
+        #[content]
+        pub cache_usage: String,
+        /// Human-readable active cache cap (may note free-space clamping on small devices).
+        #[content]
+        pub cache_limit_text: String,
+        /// This iPhone is linked to the paired watch over WatchConnectivity.
+        pub watch_supported: bool,
+        /// Configuration is on its way to the watch.
+        pub watch_syncing: bool,
+        /// The watch's cache is being read.
+        pub watch_cache_loading: bool,
+        /// Human-readable total of what the watch's cache holds (e.g. `1.2 GB`).
+        #[content]
+        pub watch_cache_used: String,
+        #[keyed(key)]
+        pub watch_cache_rows: Vec<WatchCacheRow>,
+        /// The watch's cache listing has rows to show.
+        pub has_watch_cache_rows: bool,
         pub show_translation: bool,
         /// Readings above Japanese characters in lyrics.
         pub show_furigana: bool,
@@ -1272,6 +1317,17 @@ pub mod enji {
         /// The next page of comments.
         fn more_comments(&mut self) -> Result<(), CommandError>;
         fn set_quality(&mut self, quality: Quality) -> Result<(), CommandError>;
+        /// Set the maximum disk cache cap (`5 GB` or `8 GB`) and trim excess entries.
+        fn set_cache_limit(&mut self, limit: CacheLimit) -> Result<(), CommandError>;
+        /// Clear unprotected cached audio and covers while keeping the playing track.
+        fn clear_cache(&mut self) -> Result<(), CommandError>;
+        /// Push this phone's account, sound quality and playback settings to the watch.
+        fn push_to_watch(&mut self) -> Result<(), CommandError>;
+        /// Read what the watch's cache holds now.
+        fn load_watch_cache(&mut self) -> Result<(), CommandError>;
+        /// Delete the watch's cached tracks by comma-joined keys, or all of
+        /// them with `all`.
+        fn delete_watch_cache(&mut self, keys: String) -> Result<(), CommandError>;
         /// Order the songs of the open playlist and of the local folders.
         fn set_order(&mut self, order: SongOrder) -> Result<(), CommandError>;
         fn set_order_reversed(&mut self, reversed: bool) -> Result<(), CommandError>;

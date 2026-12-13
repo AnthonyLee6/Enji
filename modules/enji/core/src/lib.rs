@@ -3,6 +3,7 @@
 //! state each time the worker wakes it.
 
 mod audio;
+mod audio_cache;
 mod beats;
 mod covers;
 mod downloads;
@@ -29,6 +30,7 @@ mod tv_audio;
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(test, allow(dead_code))]
 mod usb_audio;
+mod watch_link;
 #[cfg(target_os = "watchos")]
 mod watch_audio;
 
@@ -402,6 +404,21 @@ impl enji::Commands for EnjiEngine {
     }
     fn set_quality(&mut self, quality: Quality) -> Result<(), CommandError> {
         self.submit(Job::SetQuality(quality))
+    }
+    fn set_cache_limit(&mut self, limit: enji::CacheLimit) -> Result<(), CommandError> {
+        self.submit(Job::SetCacheLimit(limit))
+    }
+    fn clear_cache(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::ClearCache)
+    }
+    fn push_to_watch(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::PushWatchConfig)
+    }
+    fn load_watch_cache(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::LoadWatchCache)
+    }
+    fn delete_watch_cache(&mut self, keys: String) -> Result<(), CommandError> {
+        self.submit(Job::DeleteWatchCache(keys))
     }
     fn set_order(&mut self, order: SongOrder) -> Result<(), CommandError> {
         self.submit(Job::SetOrder(order))
