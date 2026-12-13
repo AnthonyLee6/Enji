@@ -19,7 +19,7 @@ mod imp {
     use objc2::{
         class, define_class, msg_send, AnyThread, ClassType,
         rc::Retained,
-        runtime::{AnyObject, Bool, NSObjectProtocol},
+        runtime::{AnyObject, Bool, NSObject, NSObjectProtocol},
     };
     use objc2_foundation::{NSDictionary, NSError, NSString};
     use std::{
@@ -40,12 +40,13 @@ mod imp {
     fn to_nsdict(json: &str) -> Retained<NSDictionary<NSString, AnyObject>> {
         let key = payload_key();
         let value = NSString::from_str(json);
-        unsafe { NSDictionary::from_slices(&[key], &[value.cast::<AnyObject>()]) }
+        let value: Retained<AnyObject> = Retained::cast(value);
+        unsafe { NSDictionary::from_slices(&[&*key], &[&*value]) }
     }
 
     fn from_nsdict(dict: &NSDictionary<NSString, AnyObject>) -> Option<String> {
         let value = dict.objectForKey(&payload_key())?;
-        let text = value.downcast::<NSString>().ok()?;
+        let text = Retained::<NSString>::downcast(value).ok()?;
         Some(text.to_string())
     }
 
@@ -82,7 +83,8 @@ mod imp {
             #[unsafe(method(sessionDidDeactivate:))]
             unsafe fn did_deactivate(&self, _session: *mut AnyObject) {
                 // Hand the session back to the new watch after a switch.
-                let _: () = unsafe { msg_send![session_of(), activateSession] };
+                let session = session_of();
+                let _: () = unsafe { msg_send![&*session, activateSession] };
             }
 
             #[unsafe(method(session:didReceiveApplicationContext:))]
@@ -128,7 +130,7 @@ mod imp {
         }
     );
 
-    fn session_of() -> Retained<AnyObject> {
+    fn session_of() -> Retained<NSObject> {
         unsafe { msg_send![class!(WCSession), defaultSession] }
     }
 
@@ -143,12 +145,12 @@ mod imp {
         if !supported() || DELEGATE.get().is_some() {
             return;
         }
-        let delegate = LinkDelegate::alloc().set_ivars(());
-        let delegate: Retained<LinkDelegate> = unsafe { msg_send![delegate, init] };
+        let allocated = LinkDelegate::alloc().set_ivars(());
+        let delegate: Retained<LinkDelegate> = unsafe { msg_send![super(allocated), init] };
         let session = session_of();
         unsafe {
-            let _: () = msg_send![&session, setDelegate: &*delegate];
-            let _: () = msg_send![&session, activateSession];
+            let _: () = msg_send![&*session, setDelegate: &*delegate];
+            let _: () = msg_send![&*session, activateSession];
         }
         let _ = DELEGATE.set(delegate);
     }
@@ -159,9 +161,10 @@ mod imp {
     pub fn push_context(json: &str) -> Result<(), String> {
         activate();
         let dict = to_nsdict(json);
+        let session = session_of();
         let mut error: *mut NSError = ptr::null_mut();
         let ok: Bool = unsafe {
-            msg_send![session_of(), updateApplicationContext: &*dict, error: &mut error]
+            msg_send![&*session, updateApplicationContext: &*dict, error: &mut error]
         };
         if ok.as_bool() {
             Ok(())
@@ -184,7 +187,10 @@ mod imp {
         // leak per request is the price of not racing their release.
         let block = RcBlock::new(move |reply: NonNull<AnyObject>, _error: NonNull<NSError>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let text = from_nsdict(unsafe { &*reply.as_ptr() })
+                let any: &AnyObject = unsafe { reply.as_ref() };
+                let text = any
+                    .downcast_ref::<NSDictionary<NSString, AnyObject>>()
+                    .and_then(from_nsdict)
                     .unwrap_or_else(|| String::from("{}"));
                 if let Some(sender) = REPLY.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = sender.send(text);
@@ -198,10 +204,11 @@ mod imp {
                 }
             }));
         });
+        let session = session_of();
         // `sendMessage:replyHandler:errorHandler:` answers nothing itself;
         // the outcome arrives through one of the two blocks.
         let _: () = unsafe {
-            msg_send![session_of(), sendMessage: &*dict, replyHandler: &*block, errorHandler: &*err_block]
+            msg_send![&*session, sendMessage: &*dict, replyHandler: &*block, errorHandler: &*err_block]
         };
         let answer = rx
             .recv_timeout(wait)
