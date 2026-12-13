@@ -6,7 +6,7 @@
 
 use bern::prelude::*;
 use enji_protocol::enji::{
-    self, CacheLimit, DesktopLyricValue, Detail, Login, LowPowerMode, LyricAlign, LyricLine, LyricSize, Panel,
+    self, DesktopLyricValue, Detail, Login, LowPowerMode, LyricAlign, LyricLine, LyricSize, Panel,
     PlayMode, Quality, Source, TopRange,
 };
 
@@ -3588,14 +3588,13 @@ pub fn tv_now_playing(
     }
 }
 
-/// The playing song on a watch: pure black to save the OLED panel, the song
-/// title and artists at top, a large transport with the circular progress
-/// around play/pause, a scrubber, and the queue and play mode at a
-/// comfortable size. The watch has no lyrics here.
+/// The playing song on a watch: pure black to save the OLED panel, the
+/// song title and artists at top, a large transport with the circular
+/// progress around play/pause, and a scrubber. No lyrics, and no small
+/// buttons at the bottom — the space belongs to the song.
 #[component]
 pub fn watch_now_playing(
     app: enji::Client,
-    #[session] draft: MainDraft,
 ) -> impl View {
     ui! {
         Stack(variant: watch_black, appearance: dark) {
@@ -3650,16 +3649,8 @@ pub fn watch_now_playing(
                             bar_time(app: app)
                         }
                         Spacer
-                        Row(gap: 16, padding_y: 2, align: center) {
-                            like_button(app: app)
-                            PopoverButton(id: watch_queue, presented: draft.now_queue_open, label: tr! { "zh-Hans" => "播放列表", "en" => "Queue" }, icon: "music.note.list", font_size: 20, prominence: plain) {
-                                watch_queue_list(app: app)
-                            }
-                            mode_button(app: app)
-                        }
                     }
                 }
-                Watch(value: app.scroll_tick) => draft.line.set(app.scroll_to)
             } else {
                 Column(align: center, padding_x: 20) {
                     Spacer
@@ -5807,8 +5798,9 @@ pub fn web_ui_settings(app: enji::Client, #[session] draft: MainDraft) -> impl V
 #[component]
 pub fn watch_settings_list(app: enji::Client) -> impl View {
     ui! {
+        // No heading of our own: the page title already sits at the top,
+        // and doubling it is what made the top look so empty.
         Form(gap: 8) {
-            Text(content: tr! { "zh-Hans" => "设置", "en" => "Settings" }, style: headline, bold: true)
             // The phone is this page's editor: its Enji changes the
             // account, the sound quality and the rest, and pushes them
             // here. Only a status, a sign-in for when the phone is away,
@@ -5834,22 +5826,11 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
                 Text(content: tr! { "zh-Hans" => "在手机 Enji 登录后可一键同步到这里", "en" => "Sign in on the iPhone to sync here in one tap" }, style: caption, emphasis: secondary, lines: 2)
             }
-            // The disk cache: what it holds, and a way to clear it now.
+            // The disk cache: capped at 8 GB, and clearable now. The cap
+            // itself needs no picker on the watch.
             Column(gap: 4, align: leading) {
                 Text(content: tr! { "zh-Hans" => "缓存", "en" => "Cache" }, style: subheadline, bold: true)
                 Text(content: tr! { "zh-Hans" => "已用 {used} · 上限 {limit}", "en" => "{used} used · cap {limit}"; used: app.cache_usage, limit: app.cache_limit_text }, style: caption, emphasis: secondary, lines: 1)
-                Row(gap: 8) {
-                    if app.cache_limit == CacheLimit::Gb5 {
-                        Button(id: cache_limit_5_on, label: tr! { "zh-Hans" => "5 GB", "en" => "5 GB" }, icon: "checkmark", shape: capsule, height: 40, width: fill, prominence: prominent) => app.set_cache_limit(CacheLimit::Gb5)
-                    } else {
-                        Button(id: cache_limit_5, label: tr! { "zh-Hans" => "5 GB", "en" => "5 GB" }, shape: capsule, height: 40, width: fill) => app.set_cache_limit(CacheLimit::Gb5)
-                    }
-                    if app.cache_limit == CacheLimit::Gb8 {
-                        Button(id: cache_limit_8_on, label: tr! { "zh-Hans" => "8 GB", "en" => "8 GB" }, icon: "checkmark", shape: capsule, height: 40, width: fill, prominence: prominent) => app.set_cache_limit(CacheLimit::Gb8)
-                    } else {
-                        Button(id: cache_limit_8, label: tr! { "zh-Hans" => "8 GB", "en" => "8 GB" }, shape: capsule, height: 40, width: fill) => app.set_cache_limit(CacheLimit::Gb8)
-                    }
-                }
                 Button(id: clear_cache, label: tr! { "zh-Hans" => "清理缓存", "en" => "Clear Cache" }, icon: "trash", shape: capsule, height: 40, width: fill) => app.clear_cache()
             }
             Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: caption, emphasis: secondary)

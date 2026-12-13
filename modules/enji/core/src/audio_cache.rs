@@ -71,8 +71,8 @@ pub fn limit_bytes(limit: &CacheLimit) -> u64 {
 
 pub fn parse_limit(raw: &str) -> CacheLimit {
     match raw {
-        "Gb8" | "8G" | "8GB" => CacheLimit::Gb8,
-        _ => CacheLimit::Gb5,
+        "Gb5" | "5G" | "5GB" => CacheLimit::Gb5,
+        _ => CacheLimit::Gb8,
     }
 }
 
@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(limit_bytes(&CacheLimit::Gb8), 8 * 1024 * 1024 * 1024);
         assert_eq!(parse_limit(limit_key(&CacheLimit::Gb5)), CacheLimit::Gb5);
         assert_eq!(parse_limit(limit_key(&CacheLimit::Gb8)), CacheLimit::Gb8);
-        assert_eq!(parse_limit("unknown"), CacheLimit::Gb5);
+        assert_eq!(parse_limit("unknown"), CacheLimit::Gb8);
         assert_eq!(format_gb_cap(CAP_5GB), "5 GB");
         assert_eq!(format_gb_cap(CAP_8GB), "8 GB");
     }
