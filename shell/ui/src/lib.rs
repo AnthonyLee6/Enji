@@ -134,6 +134,11 @@ style! {
         pressed: scale(0.96, press),
         settle: snappy,
     }
+    Stack.watch_cached_icon {
+        background: color(light: "#69DBCA", dark: "#69DBCA"),
+        foreground: color(light: "#06231E", dark: "#06231E"),
+        corner: 13,
+    }
     Stack.watch_favourite {
         background: color(light: "#FF9029", dark: "#FF9029"),
         foreground: color(light: "#150C03", dark: "#150C03"),
@@ -625,7 +630,11 @@ pub fn watch_shell(
                         Row(gap: 8, align: center) {
                             Button(id: watch_mini_open, label: tr! { "zh-Hans" => "正在播放：{name}", "en" => "Now playing: {name}"; name: song.name }, variant: bare, width: fill) {
                                 Row(gap: 8, align: center) {
-                                    Image(source: song.cover, width: 30, height: 30, fit: cover, corner: 15)
+                                    if song.cover.url == "" {
+                                        Label(title: tr! { "zh-Hans" => "音乐", "en" => "Music" }, icon: "music.note", display: icon, font_size: 16)
+                                    } else {
+                                        Image(source: song.cover, width: 30, height: 30, fit: cover, corner: 15)
+                                    }
                                     Text(content: song.name, style: caption, bold: true, lines: 1, font_family: app.track_font)
                                     Spacer
                                 }

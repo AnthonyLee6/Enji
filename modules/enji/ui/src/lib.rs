@@ -7,7 +7,7 @@
 use bern::prelude::*;
 use enji_protocol::enji::{
     self, DesktopLyricValue, Detail, Login, LowPowerMode, LyricAlign, LyricLine, LyricSize, Panel,
-    PlayMode, Quality, Source, TopRange,
+    PlayMode, Quality, SongOrder, Source, TopRange,
 };
 
 /// What a phone's own tab shows: its overview, or one of the lists it
@@ -51,7 +51,6 @@ pub struct MainDraft {
     /// presentation bindings must not be shared.
     pub bar_queue_open: bool,
     pub now_queue_open: bool,
-    pub watch_order_open: bool,
     /// The lyric size and alignment popover in the full-screen player.
     pub lyric_display_open: bool,
     /// The lyric line the lyrics stand at.
@@ -418,6 +417,20 @@ pub fn watch_mine_page(app: enji::Client) -> impl View {
                     if let Some(liked) = app.liked_list {
                         watch_playlist_row(app: app, list: liked)
                     }
+                }
+                Button(id: watch_cached, label: tr! { "zh-Hans" => "已缓存", "en" => "Cached" }, variant: watch_album, width: fill) {
+                    Row(gap: 9, variant: watch_row, align: center) {
+                        Stack(variant: watch_cached_icon, width: 42, height: 42, align: center) {
+                            Label(title: tr! { "zh-Hans" => "离线播放", "en" => "Offline" }, icon: "arrow.down.circle.fill", display: icon, font_size: 23)
+                        }
+                        Column(gap: 2, align: leading) {
+                            Text(content: tr! { "zh-Hans" => "已缓存", "en" => "Cached" }, font_size: 16, bold: true, lines: 1)
+                            Text(content: tr! { "zh-Hans" => "本机离线播放", "en" => "On this watch" }, font_size: 12, emphasis: secondary, lines: 1)
+                        }
+                        Spacer
+                    }
+                } => app.open_cached()
+                if app.login == Login::In {
                     if app.has_created {
                         Column(padding_x: 4, padding_y: 2) {
                             Text(content: tr! { "zh-Hans" => "创建的歌单", "en" => "Your Playlists" }, style: caption, emphasis: secondary)
@@ -432,6 +445,7 @@ pub fn watch_mine_page(app: enji::Client) -> impl View {
                 } else {
                     Column(gap: 10, padding_y: 10, align: center) {
                         Text(content: tr! { "zh-Hans" => "登录后即可播放你的歌单", "en" => "Sign in to play your playlists" }, style: caption, emphasis: secondary)
+                        Button(id: watch_retry_connection, label: tr! { "zh-Hans" => "重新连接", "en" => "Reconnect" }, icon: "arrow.clockwise", shape: capsule, height: 44, width: fill) => app.refresh()
                         Button(id: card_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 48, width: fill) => app.sign_in()
                     }
                 }
@@ -1772,17 +1786,48 @@ pub fn playlist_page(app: enji::Client, list: enji::Playlist, active: bool) -> i
                 Column(gap: 6, variant: watch_page) {
                     back_row(app: app)
                     Row(gap: 10, padding_y: 4, align: center) {
-                        Image(source: list.cover, width: 48, height: 48, fit: cover, corner: 12)
+                        if list.id < 0 {
+                            Stack(variant: watch_cached_icon, width: 44, height: 44, align: center) {
+                                Label(title: tr! { "zh-Hans" => "离线播放", "en" => "Offline" }, icon: "arrow.down.circle.fill", display: icon, font_size: 24)
+                            }
+                        } else {
+                            Image(source: list.cover, width: 48, height: 48, fit: cover, corner: 12)
+                        }
                         Column(gap: 3, align: leading) {
                             Text(content: list.name, font_size: 16, bold: true, lines: 2)
                             Text(content: app.opened_meta, font_size: 12, emphasis: secondary, lines: 1)
                         }
                         Spacer
                     }
-                    phone_playlist_actions(app: app, list: list)
-                    Column(gap: 4, skeleton: app.opened_loading) {
-                        ForEach(items: app.opened_songs, key: index) |song| {
-                            song_row(app: app, song: song, source: Source::Playlist, full: true, removable: app.opened_owned)
+                    if list.id < 0 && app.opened_loading {
+                        Progress(label: tr! { "zh-Hans" => "读取缓存中", "en" => "Loading cache" })
+                    } else if list.id < 0 && app.opened_loaded == 0 {
+                        Text(content: tr! { "zh-Hans" => "还没有完整缓存的歌。联网播放后，缓存完成的歌曲会出现在这里。", "en" => "Play songs online to cache them here for offline listening." }, style: footnote, emphasis: secondary)
+                    } else {
+                        watch_playlist_actions(app: app)
+                        Column(gap: 4, skeleton: app.opened_loading) {
+                            ForEach(items: app.opened_songs, key: index) |song| {
+                                if list.id < 0 {
+                                    Button(id: cached_song, label: song.name, variant: watch_album, width: fill) {
+                                        Row(gap: 8, variant: watch_row, align: center) {
+                                            if song.id == app.current_id {
+                                                Stack(variant: tint, width: 22) {
+                                                    Label(title: tr! { "zh-Hans" => "当前", "en" => "Current" }, icon: "speaker.wave.2.fill", display: icon, font_size: 14)
+                                                }
+                                            } else {
+                                                Text(content: tr! { "zh-Hans" => "{n}", "en" => "{n}"; n: song.rank }, font_size: 12, emphasis: secondary, lines: 1)
+                                            }
+                                            Column(gap: 2, align: leading) {
+                                                Text(content: song.name, font_size: 15, bold: song.id == app.current_id, lines: 1)
+                                                Text(content: song.artists, font_size: 12, emphasis: secondary, lines: 1)
+                                            }
+                                            Spacer
+                                        }
+                                    } => app.play(Source::Playlist, song.index)
+                                } else {
+                                    song_row(app: app, song: song, source: Source::Playlist, full: true, removable: app.opened_owned)
+                                }
+                            }
                         }
                     }
                     if app.opened_more {
@@ -1941,16 +1986,33 @@ pub fn phone_playlist_actions(app: enji::Client, list: enji::Playlist) -> impl V
 }
 
 #[component]
-pub fn watch_playlist_actions(app: enji::Client, #[session] draft: MainDraft) -> impl View {
+pub fn watch_order_option(app: enji::Client, order: SongOrder) -> impl View {
+    ui! {
+        if app.order == order {
+            Button(id: watch_order_selected, label: order, icon: "checkmark", prominence: prominent, shape: capsule, height: 42, width: fill) => app.set_order(order)
+        } else {
+            Button(id: watch_order_choose, label: order, shape: capsule, height: 42, width: fill) => app.set_order(order)
+        }
+    }
+}
+
+#[component]
+pub fn watch_playlist_actions(app: enji::Client) -> impl View {
     ui! {
         Row(gap: 8, align: center) {
             IconButton(id: play_all, label: tr! { "zh-Hans" => "播放全部", "en" => "Play All" }, icon: "play.fill", prominence: prominent, font_size: 19, height: 46, enabled: !app.opened_loading) => app.play(Source::Playlist, 0)
             IconButton(id: shuffle_all, label: tr! { "zh-Hans" => "随机", "en" => "Shuffle" }, icon: "shuffle", font_size: 19, height: 46, enabled: !app.opened_loading) => app.shuffle(Source::Playlist)
-            PopoverButton(id: watch_order_menu, presented: draft.watch_order_open, label: tr! { "zh-Hans" => "歌单选项", "en" => "Playlist Options" }, icon: "ellipsis", font_size: 19, height: 46) {
-                Column(gap: 8, padding_x: 8, padding_y: 8) {
+            // Keep presentation local to this button so the song list stays put.
+            PopoverButton(id: watch_order_menu, label: tr! { "zh-Hans" => "歌单选项", "en" => "Playlist Options" }, icon: "ellipsis", font_size: 19, height: 46) {
+                Column(gap: 5) {
                     if app.opened_has_current { watch_locate_current_button(app: app) }
-                    Picker(id: playlist_order, label: tr! { "zh-Hans" => "排序", "en" => "Sort By" }, label_hidden: true, selected: app.order, style: menu) => app.set_order(app.order)
                     watch_reverse_order_button(app: app)
+                    Text(content: tr! { "zh-Hans" => "排序", "en" => "Sort By" }, font_size: 13, emphasis: secondary)
+                    watch_order_option(app: app, order: SongOrder::Default)
+                    watch_order_option(app: app, order: SongOrder::Added)
+                    watch_order_option(app: app, order: SongOrder::Plays)
+                    watch_order_option(app: app, order: SongOrder::Name)
+                    watch_order_option(app: app, order: SongOrder::Artist)
                 }
             }
         }
@@ -1971,7 +2033,7 @@ pub fn locate_current_button(app: enji::Client) -> impl View {
 #[component]
 pub fn watch_locate_current_button(app: enji::Client) -> impl View {
     ui! {
-        Button(id: watch_locate_current, label: tr! { "zh-Hans" => "定位", "en" => "Locate" }, icon: "scope", shape: capsule, height: 38, width: fill, enabled: !app.opened_locating) => app.locate_current_in_playlist()
+        Button(id: watch_locate_current, label: tr! { "zh-Hans" => "定位当前歌曲", "en" => "Find Playing Song" }, icon: "scope", shape: capsule, height: 42, width: fill, enabled: !app.opened_locating) => app.locate_current_in_playlist()
     }
 }
 
@@ -3612,6 +3674,7 @@ pub fn watch_now_playing(
                         NativeValue(name: playing, value: app.playing)
                         NativeValue(name: buffering, value: app.buffering)
                         NativeValue(name: liked, value: app.current_liked)
+                        NativeText(name: cancel_loading, content: tr! { "zh-Hans" => "停止加载", "en" => "Cancel Loading" })
                         NativeText(name: unlike, content: tr! { "zh-Hans" => "取消喜欢", "en" => "Unlike" })
                         NativeAction(id: like, label: tr! { "zh-Hans" => "喜欢", "en" => "Like" }) => app.toggle_like()
                         NativeValue(name: shuffled, value: app.mode == PlayMode::Shuffle)
@@ -3843,7 +3906,13 @@ pub fn queue_song_line(app: enji::Client, song: enji::Song) -> impl View {
     ui! {
         Row(gap: if window.watch { 10 } else { 10 }, padding_x: 8, padding_y: if window.watch { 6 } else { 6 }, align: center) {
             if window.watch {
-                Image(source: song.cover, width: 40, height: 40, fit: cover, corner: 8)
+                if song.cover.url == "" {
+                    Stack(variant: watch_cached_icon, width: 36, height: 36, align: center) {
+                        Label(title: tr! { "zh-Hans" => "已缓存", "en" => "Cached" }, icon: "music.note", display: icon, font_size: 17)
+                    }
+                } else {
+                    Image(source: song.cover, width: 40, height: 40, fit: cover, corner: 8)
+                }
             } else {
                 Stack(width: 40, height: 40) {
                     cover_placeholder(side: 40.0)

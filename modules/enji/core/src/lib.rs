@@ -177,6 +177,9 @@ impl enji::Commands for EnjiEngine {
     fn sign_out(&mut self) -> Result<(), CommandError> {
         self.submit(Job::SignOut)
     }
+    fn open_cached(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::Open(net::CACHED_LIST))
+    }
     fn open_playlist(&mut self, id: i64) -> Result<(), CommandError> {
         self.submit(Job::Open(id))
     }

@@ -1216,6 +1216,8 @@ pub mod enji {
         fn sign_out(&mut self) -> Result<(), CommandError>;
         /// Open a playlist in the main area and load its songs.
         fn open_playlist(&mut self, id: i64) -> Result<(), CommandError>;
+        /// A read-only view of complete audio files on this watch.
+        fn open_cached(&mut self) -> Result<(), CommandError>;
         /// Open a playlist shown as a card: its name and cover show at once,
         /// while its songs load.
         fn show_playlist(&mut self, list: Playlist) -> Result<(), CommandError>;

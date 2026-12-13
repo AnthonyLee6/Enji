@@ -205,9 +205,13 @@ struct WatchScrubNativeView: View {
                 HStack(spacing: gap) {
                     key("backward.fill", props.previousLabel, 48, 21, action: actions.previous)
                     if props.buffering {
-                        ProgressView().tint(.black)
-                            .frame(width: play, height: play)
-                            .background(Circle().fill(amber))
+                        Button(action: actions.toggle) {
+                            ProgressView().tint(.black)
+                                .frame(width: play, height: play)
+                                .background(Circle().fill(amber))
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel(Text(verbatim: props.cancelLoading))
                     } else {
                         key(props.playing ? "pause.fill" : "play.fill",
                             props.toggleLabel, play, play * 0.43, main: true, action: actions.toggle)

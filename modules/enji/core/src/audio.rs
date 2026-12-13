@@ -811,6 +811,8 @@ pub fn exclusive_available() -> bool {
 /// A song as it downloads.
 #[derive(Clone)]
 pub struct Stream {
+    // Already complete files are decoded directly, including seeks on a cache hit.
+    cached_path: Option<std::path::PathBuf>,
     inner: Arc<(Mutex<Buffer>, Condvar)>,
 }
 
@@ -838,7 +840,19 @@ impl Stream {
         // The length may come from an untrusted HTTP header or document provider.
         let reserve = total.unwrap_or(0).min(256 * 1024) as usize;
         let buffer = Buffer { total, data: Arc::new(Vec::with_capacity(reserve)), ..Buffer::default() };
-        Self { inner: Arc::new((Mutex::new(buffer), Condvar::new())) }
+        Self { cached_path: None, inner: Arc::new((Mutex::new(buffer), Condvar::new())) }
+    }
+
+    #[cfg(any(target_os = "watchos", test))]
+    pub fn cached(path: std::path::PathBuf) -> Self {
+        let mut stream = Self::new(None);
+        stream.cached_path = Some(path);
+        stream
+    }
+
+    #[cfg(any(target_os = "watchos", test))]
+    pub fn failed(&self) -> bool {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).receipt == Receipt::Failed
     }
 
     fn change(&self, change: impl FnOnce(&mut Buffer)) {
@@ -886,7 +900,7 @@ impl Stream {
 
     /// Does not wait for data. Switching songs after EOF doesn't revoke a
     /// complete file; the analysis job has its own cancellation token.
-    fn complete_bytes(&self) -> Option<Arc<Vec<u8>>> {
+    pub(crate) fn complete_bytes(&self) -> Option<Arc<Vec<u8>>> {
         let b = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         (b.receipt == Receipt::Complete).then(|| Arc::clone(&b.data))
     }
@@ -895,17 +909,25 @@ impl Stream {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).receipt == Receipt::Complete
+        self.cached_path.is_some() || self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).receipt == Receipt::Complete
+    }
+
+    #[cfg(any(target_os = "watchos", test))]
+    const START_BYTES: u64 = 96 * 1024;
+
+    #[cfg(target_os = "watchos")]
+    fn has_prefix(&self) -> bool {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).data.len() >= Self::START_BYTES as usize
     }
 
     /// Let the first cellular burst arrive before starting the decoder.
     /// Only the audio worker waits. EOF, errors and track changes wake it.
     #[cfg(any(target_os = "watchos", test))]
     fn prebuffer(&self, budget: Duration) {
-        const START_BYTES: u64 = 96 * 1024;
+        if self.cached_path.is_some() { return; }
         let (lock, arrived) = &*self.inner;
         let buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let target = buffer.total.unwrap_or(START_BYTES).min(START_BYTES) as usize;
+        let target = buffer.total.unwrap_or(Self::START_BYTES).min(Self::START_BYTES) as usize;
         let _result = arrived.wait_timeout_while(buffer, budget, |b| {
             b.receipt == Receipt::Receiving && b.data.len() < target
         });
@@ -1063,7 +1085,11 @@ struct Decoded {
 
 impl Decoded {
     fn open(stream: &Stream) -> Result<Self, String> {
-        let input = TrackDecoder::open(Box::new(stream.reader()), false)?;
+        let source: Box<dyn MediaSource> = match &stream.cached_path {
+            Some(path) => Box::new(std::fs::File::open(path).map_err(|e| e.to_string())?),
+            None => Box::new(stream.reader()),
+        };
+        let input = TrackDecoder::open(source, false)?;
         let rate = input.params.sample_rate.unwrap_or(44_100);
         let total = input.params.n_frames.map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(rate)));
         let channels = input.params.channels.map_or(2, |channels| channels.count() as u16);
@@ -1251,7 +1277,11 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn start(volume: f32, exclusive: bool) -> Self {
+    pub fn start(
+        volume: f32,
+        exclusive: bool,
+        #[cfg(target_os = "watchos")] notify: impl Fn() + Send + 'static,
+    ) -> Self {
         let (commands, receive) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = status.clone();
@@ -1267,6 +1297,8 @@ impl Audio {
                     shared,
                     volume,
                     exclusive,
+                    #[cfg(target_os = "watchos")]
+                    notify,
                 )
             });
         Self { commands, status }
@@ -1452,6 +1484,7 @@ fn run(
     status: Arc<Mutex<Status>>,
     mut volume: f32,
     exclusive: bool,
+    #[cfg(target_os = "watchos")] notify: impl Fn(),
 ) {
     let report = |f: &dyn Fn(&mut Status)| f(&mut status.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1495,7 +1528,8 @@ fn run(
         let received = {
             // Commands and audio route notifications wake this wait immediately.
             let active = current.is_some() && sink.as_ref().is_some_and(|s| !s.is_paused());
-            commands.recv_timeout(Duration::from_millis(if active { 100 } else { 1000 }))
+            output.expire_park();
+            commands.recv_timeout(Duration::from_millis(if active { 120 } else { 1000 }))
         };
         #[cfg(not(target_os = "watchos"))]
         let received = commands
@@ -1504,7 +1538,7 @@ fn run(
         match received {
             Ok(Command::Play(token, stream, requested, from)) => {
                 #[cfg(target_os = "watchos")]
-                if current.is_some() {
+                if current.is_some() || !stream.is_complete() && !stream.has_prefix() {
                     output.rest();
                 }
                 sink = None;
@@ -1768,9 +1802,12 @@ fn run(
                     output.rest();
                     report(&|s| s.external_pause = current);
                 }
-            } else if pause && let Some(saved) = &mut suspended {
-                saved.paused = true;
-                report(&|s| s.external_pause = current);
+            } else if pause {
+                output.rest();
+                if let Some(saved) = &mut suspended {
+                    saved.paused = true;
+                    report(&|s| s.external_pause = current);
+                }
             }
         }
         if looked.elapsed() >= LOOK_AGAIN {
@@ -1890,7 +1927,14 @@ fn run(
             now.effective_gain_db = if current.is_some() { routed_gain(gain_db, now.bit_perfect_bypass) } else { 0.0 };
         }
         if ended {
+            #[cfg(not(target_os = "watchos"))]
             output.rest();
+            #[cfg(target_os = "watchos")]
+            {
+                sink = None;
+                output.park();
+                notify();
+            }
         }
     }
 }
@@ -1987,6 +2031,32 @@ mod tests {
         // Shared -> bit-perfect DAC -> ordinary USB mixer/shared fallback.
         assert_eq!([false, true, false].map(|route| super::routed_gain(locked, route)), [locked, 0.0, locked]);
         assert_eq!(super::routed_gain(f32::NAN, false), 0.0);
+    }
+
+    #[test]
+    fn watch_cached_file_decodes_and_seeks_without_a_second_buffer() {
+        use rodio::Source;
+        let path = std::env::temp_dir().join(format!("enji-{}.audio", rand::random::<u64>()));
+        let wav = tone();
+        std::fs::write(&path, &wav).unwrap();
+        let disk = Stream::cached(path.clone());
+        assert!(disk.is_complete());
+        assert!(disk.complete_bytes().is_none());
+        let memory = Stream::new(Some(wav.len() as u64));
+        memory.push(&wav);
+        memory.finish();
+        let mut actual = Decoded::open(&disk).unwrap();
+        let mut expected = Decoded::open(&memory).unwrap();
+        for ms in [0, 1300, 270] {
+            let at = std::time::Duration::from_millis(ms);
+            actual.try_seek(at).unwrap();
+            expected.try_seek(at).unwrap();
+            let samples = actual.by_ref().take(1000).collect::<Vec<_>>();
+            assert_eq!(samples.len(), 1000);
+            assert!(samples.into_iter().eq(expected.by_ref().take(1000)));
+        }
+        drop(actual);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

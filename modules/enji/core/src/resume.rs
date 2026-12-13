@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 const QUEUE: &str = "queue.json";
 const PLACE: &str = "place.json";
 /// How often the place of a playing song is written down.
-const SAVE_EVERY: Duration = Duration::from_secs(5);
+// On pause and track change we still checkpoint immediately.
+const SAVE_EVERY: Duration = Duration::from_secs(if cfg!(target_os = "watchos") { 20 } else { 5 });
 
 /// What to open with: the queue, the song in it, and how far it was.
 pub struct Left {
@@ -20,6 +21,7 @@ pub struct Left {
     pub at: usize,
     pub position: f64,
     pub play_next_count: usize,
+    pub cache_only: bool,
 }
 
 fn left_from(queue: &Value, place: &Value) -> Option<Left> {
@@ -41,7 +43,7 @@ fn left_from(queue: &Value, place: &Value) -> Option<Left> {
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n <= songs.len() - at - 1)
             .unwrap_or(0);
-        Left { songs, at, position: place["position"].as_f64().unwrap_or(0.0).max(0.0), play_next_count }
+        Left { songs, at, cache_only: place["cacheOnly"].as_bool().unwrap_or(false), position: place["position"].as_f64().unwrap_or(0.0).max(0.0), play_next_count }
     })
 }
 
@@ -87,6 +89,7 @@ fn save_queue(songs: &[Song]) -> io::Result<()> {
 #[derive(Default)]
 pub struct Resume {
     queue: Option<u64>,
+    pub cache_only: bool,
     play_next_count: usize,
     saved_at: Option<Instant>,
 }
@@ -127,6 +130,7 @@ impl Resume {
                 "position": position,
                 "playNext": self.play_next_count,
                 "queueMark": queue_mark,
+                "cacheOnly": self.cache_only,
             }),
         );
     }
@@ -146,6 +150,8 @@ mod tests {
         assert_eq!(left.songs.len(), 2);
         assert_eq!(left.at, 1);
         assert_eq!(left.position, 83.5);
+        assert!(!left.cache_only);
+        assert!(left_from(&songs(), &json!({"at": 0, "cacheOnly": true})).unwrap().cache_only);
         assert_eq!(left.play_next_count, 0);
     }
 

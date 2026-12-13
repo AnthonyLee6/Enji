@@ -1,0 +1,702 @@
+//! Watch-only streaming. The next song owns at most one suspended URLSession
+//! transfer. Only the active song owns a cache writer or can publish Ready.
+use super::{CACHED_LIST, Job, SourceLevel, TrackAddress, Worker, normalization, resolve_track};
+use crate::{
+    audio::Stream,
+    audio_cache::{self, library},
+    http::{Client, Response, StatusCode, header},
+};
+use enji_protocol::enji::{PlayMode, Quality, Song};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::mpsc::UnboundedSender,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+const LEAD: f64 = 12.0;
+const RECOVERY_LEAD: f64 = 20.0;
+const PREFIX: usize = 384 * 1024;
+const OPEN: Duration = Duration::from_secs(8);
+const IDLE: Duration = Duration::from_secs(5);
+const SLOW: Duration = Duration::from_secs(3);
+
+struct Prepared {
+    track: TrackAddress,
+    response: Response,
+    total: Option<u64>,
+    prefix: Vec<u8>,
+}
+
+struct Pending {
+    id: i64,
+    tier: Quality,
+    since: Instant,
+    task: JoinHandle<Result<Prepared, String>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Playback {
+    active: Option<JoinHandle<()>>,
+    next: Option<Pending>,
+    attempted: bool,
+    pub(super) reopened: bool,
+    // Only natural transitions are allowed to substitute another cached song.
+    pub(super) after_end: Option<i64>,
+    pub(super) deferred: Option<i64>,
+    substitute: bool,
+}
+
+impl Playback {
+    pub(super) fn cancel_active(&mut self) {
+        if let Some(task) = self.active.take() {
+            task.abort();
+        }
+    }
+
+    pub(super) fn cancel_next(&mut self) {
+        self.next = None;
+        self.attempted = false;
+    }
+
+    pub(super) fn queue_changed(&mut self) {
+        self.cancel_next();
+        self.deferred = None;
+        self.after_end = None;
+    }
+
+    pub(super) fn new_track(&mut self) {
+        self.attempted = false;
+        self.reopened = false;
+        self.deferred = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.cancel_active();
+        *self = Self::default();
+    }
+}
+
+impl Worker {
+    pub(super) fn stop_loading(&mut self) {
+        let from = self.start_at.unwrap_or(self.position);
+        self.watch.cancel_next();
+        self.reset_source();
+        self.paused = true;
+        self.show_left(from, true);
+        self.shared.update(|s| {
+            s.buffering = false;
+            s.playing = false;
+        });
+        self.show_now_playing(None);
+        self.tell_playback();
+    }
+
+    /// A truncated transfer is not a natural track end. If byte-range
+    /// recovery was impossible, reopen at the last valid position once.
+    pub(super) fn watch_interrupted(&mut self, status: &crate::audio::Status) -> bool {
+        let ended = status.ended == Some(self.token);
+        let failed = status.error_token == Some(self.token);
+        if (!ended && !failed)
+            || status.external_pause == Some(self.token)
+            || self.paused
+            || self.left_at.is_some()
+        {
+            return false;
+        }
+        let Some(stream) = &self.stream else {
+            return false;
+        };
+        let Some(song) = self.queue.get(self.at) else {
+            return false;
+        };
+        let from = if status.token == Some(self.token) {
+            self.position.max(status.position)
+        } else {
+            self.position
+        };
+        let cut_short = ended && song.seconds > from + 5.0 && !self.shared.read(|s| s.preview);
+        if !stream.failed() && !cut_short {
+            return false;
+        }
+        if !self.watch.reopened
+            && self.queue_list != CACHED_LIST
+            && song.id > 0
+            && song.file.is_empty()
+            && !stream.is_complete()
+        {
+            self.watch.reopened = true;
+            self.watch.cancel_next();
+            self.reload_at(song.clone(), from);
+        } else {
+            self.position = from;
+            self.stop_loading();
+            self.shared.fail("播放中断，已保留进度，点播放重试");
+        }
+        true
+    }
+
+    /// The displayed queue already accounts for inserted songs and shuffling.
+    /// A new shuffle round isn't predictable, so don't guess at the boundary.
+    pub(super) fn prepare_next(&mut self, remaining: f64) {
+        let recovering = self.watch.deferred.is_some();
+        let lead = if recovering { RECOVERY_LEAD } else { LEAD };
+        if self.watch.attempted
+            || self.queue_list == CACHED_LIST
+            || self.paused
+            || self.queue.len() < 2
+            || self.room.is_some()
+            || self.in_fm()
+            || !(0.0..=lead).contains(&remaining)
+            || !self.stream.as_ref().is_some_and(Stream::is_complete)
+        {
+            return;
+        }
+        self.watch.attempted = true;
+        let Some((song, tier)) = self.shared.read(|s| {
+            if !s.netease || s.preview || s.mode == PlayMode::RepeatOne {
+                return None;
+            }
+            let target = if let Some(id) = self.watch.deferred {
+                self.queue.iter().find(|song| song.id == id)?
+            } else {
+                if s.mode == PlayMode::Shuffle
+                    && self.play_next_count == 0
+                    && self.shuffle.position + 1 >= self.shuffle.order.len()
+                {
+                    return None;
+                }
+                s.queue.get(1)?
+            };
+            (target.id > 0
+                && target.id != s.current_id
+                && target.file.is_empty()
+                && !target.unavailable)
+                .then(|| (target.clone(), s.quality.clone()))
+        }) else {
+            return;
+        };
+        if library::present(song.id, &tier) {
+            return;
+        }
+        let http = self.http.clone();
+        let (id, quality) = (song.id, tier.clone());
+        let task = tokio::spawn(async move {
+            let budget = if recovering { OPEN * 2 } else { OPEN };
+            timeout(budget, prepare(&http, &song, &quality, true))
+                .await
+                .map_err(|_| "预缓冲超时".to_owned())?
+        });
+        self.watch.next = Some(Pending {
+            id,
+            tier,
+            since: Instant::now(),
+            task,
+        });
+    }
+
+    pub(super) fn load_watch(&mut self, song: Song, tier: Quality) {
+        let token = self.token;
+        let jobs = self.jobs.clone();
+        let previous = self.watch.after_end.take();
+        let offline = self.queue_list == CACHED_LIST;
+        let substitute = std::mem::take(&mut self.watch.substitute);
+        let pending = self.watch.next.take().filter(|p| {
+            p.id == song.id && p.tier == tier && p.since.elapsed() < Duration::from_secs(25)
+        });
+        if let Some((path, actual)) = library::find(song.id, &tier, offline || substitute) {
+            play_file(&jobs, token, path, actual);
+            return;
+        }
+        if offline || substitute || !self.shared.read(|s| s.netease) {
+            let _ = jobs.send(Job::Failed {
+                token,
+                message: "缓存已清理，请重新打开已缓存列表".into(),
+            });
+            return;
+        }
+        let http = self.http.clone();
+        self.watch.active = Some(tokio::spawn(async move {
+            let lead = pending
+                .as_ref()
+                .map_or(Duration::ZERO, |p| p.since.elapsed());
+            let opening = acquire(&http, &song, &tier, pending);
+            tokio::pin!(opening);
+            // Give automatic transitions a local escape route on a slow handoff.
+            // A foreground selection and a resumed song always keep their identity.
+            let mut checked = false;
+            let result = tokio::select! {
+                biased;
+                result = &mut opening => result,
+                _ = sleep(SLOW.saturating_sub(lead)), if previous.is_some() => {
+                    checked = true;
+                    fallback(&jobs, token, previous).await;
+                    opening.await
+                }
+            };
+            match result {
+                Ok(prepared) => play_stream(&http, &jobs, token, &song, &tier, prepared).await,
+                Err(message) => {
+                    if let Some((path, actual)) = library::find(song.id, &tier, true) {
+                        play_file(&jobs, token, path, actual);
+                        return;
+                    }
+                    if !checked && previous.is_some() && transient(&message) {
+                        fallback(&jobs, token, previous).await;
+                    }
+                    let message = if transient(&message) {
+                        "网络暂不可用，点播放重试或打开「已缓存」".to_owned()
+                    } else {
+                        message
+                    };
+                    let _ = jobs.send(Job::Failed { token, message });
+                }
+            }
+        }));
+    }
+
+    pub(super) fn substitute_cached(&mut self, token: u64, previous: i64, ids: HashSet<i64>) {
+        if self.token != token
+            || self.paused
+            || self.stream.is_some()
+            || self.queue_list == CACHED_LIST
+            || self.room.is_some()
+            || self.play_next_count > 0
+            || self.in_fm()
+        {
+            return;
+        }
+        let Some(wanted) = self.queue.get(self.at).map(|song| song.id) else {
+            return;
+        };
+        // A different cached quality of the requested song is always
+        // preferable to a substitute. Invalidate the slower online job.
+        if ids.contains(&wanted) {
+            self.watch.substitute = true;
+            self.reload_at(self.queue[self.at].clone(), self.start_at.unwrap_or(0.0));
+            return;
+        }
+        let index = self.shared.read(|s| {
+            if s.mode == PlayMode::RepeatOne {
+                return None;
+            }
+            cached_candidate(&s.queue, &ids, previous, wanted)
+        });
+        if let Some(index) = index.filter(|&i| i < self.queue.len()) {
+            self.watch.substitute = true;
+            self.start(index);
+            self.watch.deferred = Some(wanted);
+        }
+    }
+}
+
+fn cached_candidate(
+    queue: &[Song],
+    ids: &HashSet<i64>,
+    previous: i64,
+    wanted: i64,
+) -> Option<usize> {
+    // On repeated offline transitions walk forward from the last substitute
+    // instead of alternating between the same two cached songs.
+    let first = queue
+        .iter()
+        .position(|s| s.id == previous)
+        .map_or(0, |i| i + 1);
+    queue[first..]
+        .iter()
+        .chain(&queue[..first])
+        .find(|s| s.id != previous && s.id != wanted && !s.unavailable && ids.contains(&s.id))
+        .and_then(|s| usize::try_from(s.index).ok())
+}
+
+async fn fallback(jobs: &UnboundedSender<Job>, token: u64, previous: Option<i64>) {
+    if let Some(previous) = previous
+        && let Ok(ids) = tokio::task::spawn_blocking(library::ids).await
+        && !ids.is_empty()
+    {
+        let _ = jobs.send(Job::WatchFallback {
+            token,
+            previous,
+            ids,
+        });
+    }
+}
+
+fn play_file(jobs: &UnboundedSender<Job>, token: u64, path: std::path::PathBuf, tier: Quality) {
+    let label = super::quality_label(audio_cache::quality_tag(&tier));
+    let _ = jobs.send(Job::Ready {
+        token,
+        stream: Stream::cached(path),
+        cached: Some(tier),
+        preview: false,
+        lines: Vec::new(),
+        format: format!("{label} · 本机"),
+    });
+}
+
+fn transient(message: &str) -> bool {
+    #[cfg(target_os = "watchos")]
+    if watchos_http::is_transient_network_error(message) {
+        return true;
+    }
+    message.contains("code -1001") || message.contains("code -1005")
+}
+
+async fn prepare(
+    http: &Client,
+    song: &Song,
+    tier: &Quality,
+    warm: bool,
+) -> Result<Prepared, String> {
+    let track = resolve_track(&enji_kit::client(), song, tier).await?;
+    let mut response = http
+        .get(&track.url)
+        .header("Accept-Encoding", "identity")
+        .send()
+        .await
+        .and_then(Response::error_for_status)
+        .map_err(|e| format!("音频连接失败：{e}"))?;
+    if response.status() != StatusCode::OK || response.headers().contains_key(header::CONTENT_RANGE)
+    {
+        return Err("音频响应不完整（code -1005）".into());
+    }
+    // Some clients report remaining bytes once chunk() has been called.
+    let total = response.content_length();
+    let mut prefix = Vec::with_capacity(if warm { PREFIX } else { 0 });
+    // Wait for actual data, not merely HTTP headers, before handing off.
+    loop {
+        match response.chunk().await.map_err(|e| e.to_string())? {
+            Some(chunk) => prefix.extend_from_slice(&chunk),
+            None if prefix.is_empty() => return Err("音源为空（code -1005）".into()),
+            None => break,
+        }
+        if !prefix.is_empty() && (!warm || prefix.len() >= PREFIX) {
+            break;
+        }
+    }
+    #[cfg(target_os = "watchos")]
+    if warm {
+        response.suspend();
+    }
+    Ok(Prepared {
+        track,
+        response,
+        total,
+        prefix,
+    })
+}
+
+async fn acquire(
+    http: &Client,
+    song: &Song,
+    tier: &Quality,
+    pending: Option<Pending>,
+) -> Result<Prepared, String> {
+    if let Some(mut pending) = pending
+        && let Ok(Ok(Ok(prepared))) = timeout(Duration::from_millis(1400), &mut pending.task).await
+    {
+        #[cfg(target_os = "watchos")]
+        prepared.response.resume();
+        return Ok(prepared);
+    }
+    // The per-attempt deadline includes metadata, DNS, connection and first byte.
+    let open = || async {
+        timeout(OPEN, prepare(http, song, tier, false))
+            .await
+            .unwrap_or_else(|_| Err("网络连接超时（code -1001）".into()))
+    };
+    match open().await {
+        Err(e) if transient(&e) => {
+            sleep(Duration::from_millis(1200)).await;
+            open().await
+        }
+        result => result,
+    }
+}
+
+fn valid_range(range: &str, offset: u64, size: u64) -> bool {
+    let Some((span, total)) = range.strip_prefix("bytes ").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    let Some((first, last)) = span.split_once('-') else {
+        return false;
+    };
+    offset < size
+        && first.parse().ok() == Some(offset)
+        && last.parse().ok() == Some(size - 1)
+        && total.parse().ok() == Some(size)
+}
+
+/// Never append a full response or a different encoding to a partial file.
+async fn resume(
+    http: &Client,
+    url: &str,
+    size: u64,
+    offset: u64,
+    etag: Option<&str>,
+) -> Option<Response> {
+    let mut request = http
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .header("Range", format!("bytes={offset}-"));
+    if let Some(tag) = etag {
+        request = request.header("If-Range", tag);
+    }
+    let response = timeout(Duration::from_secs(5), request.send())
+        .await
+        .ok()?
+        .ok()?;
+    let range = response
+        .headers()
+        .get(header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    if response.status() != StatusCode::PARTIAL_CONTENT
+        || !valid_range(range, offset, size)
+        || response
+            .content_length()
+            .is_some_and(|len| len != size - offset)
+        || etag.is_some_and(|tag| {
+            response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                != Some(tag)
+        })
+    {
+        return None;
+    }
+    Some(response)
+}
+
+async fn play_stream(
+    http: &Client,
+    jobs: &UnboundedSender<Job>,
+    token: u64,
+    song: &Song,
+    tier: &Quality,
+    prepared: Prepared,
+) {
+    let Prepared {
+        track,
+        mut response,
+        total,
+        prefix,
+    } = prepared;
+    let tag = response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.starts_with('"') && v.ends_with('"'))
+        .map(str::to_owned);
+    let key = track
+        .key
+        .or_else(|| normalization::etag_key(song.id, &response));
+    let _ = jobs.send(Job::SourcePrepared {
+        token,
+        level: SourceLevel::new(key, None, track.preview),
+    });
+    let stream = Stream::new(total);
+    stream.push(&prefix);
+    if jobs
+        .send(Job::Ready {
+            token,
+            stream: stream.clone(),
+            preview: track.preview,
+            lines: Vec::new(),
+            format: track.format,
+            cached: None,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let mut sink = if !track.preview && track.cacheable {
+        audio_cache::begin_stream_cache(song.id, tier)
+    } else {
+        None
+    };
+    if let Some(sink) = &mut sink {
+        sink.write(&prefix);
+    }
+    let mut offset = prefix.len() as u64;
+    drop(prefix);
+    let mut attempts = 0;
+    while !stream.cancelled() {
+        match timeout(IDLE, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
+                offset += bytes.len() as u64;
+                stream.push(&bytes);
+                if let Some(sink) = &mut sink {
+                    sink.write(&bytes);
+                }
+            }
+            Ok(Ok(None)) if total.is_none_or(|n| n == offset) => {
+                stream.finish();
+                if !stream.is_complete() || stream.cancelled() {
+                    return;
+                }
+                if sink.is_some_and(|s| s.finish()) {
+                    library::save(song, tier);
+                    let _ = jobs.send(Job::PruneCache);
+                }
+                if !track.preview {
+                    let _ = jobs.send(Job::SourceComplete { token, stream });
+                }
+                return;
+            }
+            _ => {
+                drop(response);
+                let mut restored = None;
+                if let Some(size) = total.filter(|n| offset < *n) {
+                    while attempts < 2 && restored.is_none() && !stream.cancelled() {
+                        attempts += 1;
+                        sleep(Duration::from_millis(400 * attempts)).await;
+                        restored = resume(http, &track.url, size, offset, tag.as_deref()).await;
+                    }
+                }
+                let Some(next) = restored else {
+                    stream.fail();
+                    let _ = jobs.send(Job::SourceIncomplete { token });
+                    return;
+                };
+                response = next;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "watchos")))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn song(id: i64, index: usize) -> Song {
+        enji_kit::convert::song_from_json(&serde_json::json!({"id": id}), index)
+    }
+
+    #[test]
+    fn watch_fallback_walks_the_display_order_and_skips_missing_songs() {
+        let mut queue = vec![song(7, 2), song(8, 1), song(9, 0), song(10, 3), song(11, 4)];
+        queue[1].unavailable = true;
+        let ids = HashSet::from([7, 8, 9, 10, 11]);
+        assert_eq!(cached_candidate(&queue, &ids, 11, 7), Some(0));
+        assert_eq!(cached_candidate(&queue, &ids, 9, 7), Some(3));
+        assert_eq!(cached_candidate(&queue, &ids, 10, 7), Some(4));
+        assert_eq!(
+            cached_candidate(&queue, &HashSet::from([7, 8, 9]), 9, 7),
+            None
+        );
+        assert_eq!(cached_candidate(&[], &ids, 7, 8), None);
+    }
+
+    fn server(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/song", server.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let mut requests = vec![];
+            for reply in replies {
+                let (mut socket, _) = server.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") && reader.read_line(&mut req).unwrap() != 0 {}
+                requests.push(req.to_ascii_lowercase());
+                write!(socket, "HTTP/1.1 {reply}").unwrap();
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn watch_interrupted_transfer_continues_at_exact_byte_offset() {
+        let http = Client::builder().no_proxy().build().unwrap();
+        let (url, mock) = server(vec![
+            "200 OK\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: 10\r\n\r\nabc",
+            "206 Partial Content\r\nConnection: close\r\nETag: \"one\"\r\nContent-Range: bytes 3-9/10\r\nContent-Length: 7\r\n\r\ndefghij",
+        ]);
+        let mut response = http.get(&url).send().await.unwrap();
+        let total = response.content_length();
+        let prefix = response.chunk().await.unwrap().unwrap().to_vec();
+        let track = TrackAddress {
+            url,
+            preview: false,
+            format: String::new(),
+            key: None,
+            cacheable: false,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        play_stream(
+            &http,
+            &tx,
+            3,
+            &song(12, 0),
+            &Quality::Higher,
+            Prepared {
+                track,
+                response,
+                total,
+                prefix,
+            },
+        )
+        .await;
+        let mut ready = false;
+        let mut complete = false;
+        while let Ok(job) = rx.try_recv() {
+            match job {
+                Job::Ready {
+                    token: 3, stream, ..
+                } => {
+                    assert!(!ready);
+                    ready = true;
+                    assert_eq!(stream.complete_bytes().unwrap().as_slice(), b"abcdefghij");
+                }
+                Job::SourceComplete { token: 3, .. } => complete = true,
+                Job::SourceIncomplete { .. } | Job::Failed { .. } => {
+                    panic!("unexpected playback error")
+                }
+                _ => {}
+            }
+        }
+        assert!(ready && complete);
+        let requests = mock.join().unwrap();
+        assert!(requests[1].contains("range: bytes=3-\r\n"));
+        assert!(requests[1].contains("if-range: \"one\"\r\n"));
+    }
+
+    #[tokio::test]
+    async fn watch_resume_rejects_ignored_range_changed_file_and_bad_offsets() {
+        let http = Client::builder().no_proxy().build().unwrap();
+        let (url, mock) = server(vec![
+            "200 OK\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: 10\r\n\r\nabcdefghij",
+            "206 Partial Content\r\nConnection: close\r\nETag: \"two\"\r\nContent-Range: bytes 3-9/10\r\nContent-Length: 7\r\n\r\ndefghij",
+        ]);
+        for _ in 0..2 {
+            assert!(resume(&http, &url, 10, 3, Some("\"one\"")).await.is_none());
+        }
+        mock.join().unwrap();
+        for range in [
+            "bytes 0-9/10",
+            "bytes 3-8/10",
+            "bytes 3-9/11",
+            "bytes 3-9/*",
+            "garbage",
+        ] {
+            assert!(!valid_range(range, 3, 10));
+        }
+    }
+}

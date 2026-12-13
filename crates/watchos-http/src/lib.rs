@@ -110,6 +110,16 @@ mod imp {
     }
 
     impl StreamingResponse {
+        /// Park a single in-flight prefetch after the first audio bytes.
+        /// Dropping the response cancels it even if the task is suspended.
+        pub fn suspend(&self) {
+            if !self.guard.finished { self.guard.task.suspend(); }
+        }
+
+        pub fn resume(&self) {
+            if !self.guard.finished { self.guard.task.resume(); }
+        }
+
         pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
             match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, self.rx.recv()).await {
                 Ok(Some(Ok(chunk))) => Ok(Some(chunk)),

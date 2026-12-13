@@ -181,6 +181,9 @@ mod watchos {
     }
 
     impl Response {
+        pub fn suspend(&self) { self.stream.suspend(); }
+        pub fn resume(&self) { self.stream.resume(); }
+
         pub fn status(&self) -> StatusCode {
             self.status
         }

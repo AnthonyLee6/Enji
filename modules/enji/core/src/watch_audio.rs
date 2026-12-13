@@ -46,7 +46,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CHANNELS: u16 = 2;
@@ -55,6 +55,7 @@ const LONG_FORM_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// The running watchOS output. Lives on the `enji-audio` thread.
 pub struct Output {
+    parked: Option<Instant>,
     controller: Arc<DynamicMixerController<f32>>,
     mixer: Arc<Pcm>,
     muted: Arc<AtomicBool>,
@@ -342,6 +343,7 @@ impl Output {
         let observers = register_observers(&events, wake);
 
         Ok(Output {
+            parked: None,
             controller,
             mixer,
             muted,
@@ -383,7 +385,9 @@ impl Output {
         if self.events.pause_pending() {
             return false;
         }
+        let parked = self.parked.take().is_some();
         if !self.is_broken() {
+            if parked { self.mixer.run(true); }
             return true;
         }
         if !self.events.activate(activate_session, || std::thread::sleep(Duration::from_millis(350))) {
@@ -413,7 +417,21 @@ impl Output {
         self.mixer.seek(on);
     }
 
+    /// Keep a healthy output for the immediate transition only. There is no
+    /// decoder spin or periodic silent track to keep the application alive.
+    pub fn park(&mut self) {
+        self.mixer.run(false);
+        self.parked = Some(Instant::now());
+    }
+
+    pub fn expire_park(&mut self) {
+        if self.parked.is_some_and(|at| at.elapsed() >= Duration::from_millis(900)) {
+            self.rest();
+        }
+    }
+
     pub fn rest(&mut self) {
+        self.parked = None;
         self.mixer.run(false);
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             if self.engine.isRunning() {

@@ -13,15 +13,23 @@ const PREROLL: usize = 3 * BLOCK;
 #[derive(Default)]
 struct State {
     samples: VecDeque<f32>,
-    primed: bool,
     running: bool,
     seeking: bool,
     closed: bool,
     epoch: u64,
 }
 
+// The audio callback can consume its own reserve while the decoder is
+// publishing a block. The decoder never needs this lock.
+#[derive(Default)]
+struct Render {
+    samples: VecDeque<f32>,
+    primed: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Pcm {
+    render: Mutex<Render>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -32,6 +40,7 @@ impl Pcm {
     ) -> Result<Arc<Self>, String> {
         let pcm = Arc::new(Self::default());
         pcm.lock().samples.reserve(CAPACITY);
+        pcm.render.lock().unwrap().samples.reserve(2 * CAPACITY);
         let worker = Arc::clone(&pcm);
         std::thread::Builder::new()
             .name("enji-pcm".into())
@@ -80,11 +89,13 @@ impl Pcm {
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {
+        let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.lock();
         f(&mut state);
         state.epoch = state.epoch.wrapping_add(1);
         state.samples.clear();
-        state.primed = false;
+        render.samples.clear();
+        render.primed = false;
         self.changed.notify_one();
     }
 
@@ -102,12 +113,21 @@ impl Pcm {
 
     /// A song may have left the decoder but still have a short audible tail.
     pub fn has_audio(&self) -> bool {
-        self.lock().samples.iter().any(|&sample| sample != 0.0)
+        let render = self.render.lock().unwrap_or_else(|e| e.into_inner());
+        render.samples.iter().any(|&sample| sample != 0.0)
+            || self.lock().samples.iter().any(|&sample| sample != 0.0)
     }
 
     pub fn read(&self, frames: usize) -> Option<Frames<'_>> {
-        let mut state = self.state.try_lock().ok()?;
+        let mut state = self.render.try_lock().ok()?;
         let needed = frames.saturating_mul(2).min(CAPACITY - BLOCK);
+        if (state.samples.len() <= PREROLL || state.samples.len() < needed)
+            && let Ok(mut decoder) = self.state.try_lock()
+            && !decoder.samples.is_empty()
+        {
+            state.samples.append(&mut decoder.samples);
+            self.changed.notify_one();
+        }
         // After an underrun, let the decoder get ahead again instead of
         // alternating fragments of sound and silence on each callback.
         if state.samples.len() < needed || (!state.primed && state.samples.len() < PREROLL) {
@@ -115,16 +135,12 @@ impl Pcm {
             return None;
         }
         state.primed = true;
-        Some(Frames {
-            state,
-            changed: &self.changed,
-        })
+        Some(Frames { state })
     }
 }
 
 pub(crate) struct Frames<'a> {
-    state: MutexGuard<'a, State>,
-    changed: &'a Condvar,
+    state: MutexGuard<'a, Render>,
 }
 
 impl Iterator for Frames<'_> {
@@ -138,9 +154,6 @@ impl Drop for Frames<'_> {
     fn drop(&mut self) {
         if self.state.samples.is_empty() {
             self.state.primed = false;
-        }
-        if self.state.samples.len() <= CAPACITY - BLOCK {
-            self.changed.notify_one();
         }
     }
 }
@@ -184,6 +197,24 @@ mod tests {
         assert!(!pcm.has_audio());
         pcm.seek(false);
         assert!(pcm.read(1).is_none());
+    }
+
+    #[test]
+    fn watch_audio_continues_while_decoder_is_publishing() {
+        let pcm = Pcm::default();
+        pcm.lock().samples.extend((0..CAPACITY).map(|i| i as f32));
+        assert_eq!(pcm.read(1).unwrap().next(), Some(0.0));
+        {
+            let _busy = pcm.lock();
+            let mut frames = pcm.read(512).unwrap();
+            for i in 1..=CAPACITY - BLOCK {
+                assert_eq!(frames.next(), Some(i as f32));
+            }
+        }
+        pcm.lock().samples.extend([0.5; BLOCK]);
+        let mut frames = pcm.read(512).unwrap();
+        assert_eq!(frames.nth(BLOCK - 2), Some((CAPACITY - 1) as f32));
+        assert_eq!(frames.next(), Some(0.5));
     }
 
     #[test]

@@ -19,6 +19,8 @@
 //!   or clears cache, or once lazily at startup).
 
 use crate::store;
+#[cfg(any(target_os = "watchos", test))]
+pub(crate) mod library;
 use enji_protocol::enji::{CacheLimit, Quality};
 use std::{
     fs,
@@ -278,9 +280,9 @@ impl StreamSink {
 
 impl Drop for StreamSink {
     fn drop(&mut self) {
-        if self.file.is_some() {
-            let _ = fs::remove_file(&self.tmp);
-        }
+        drop(self.file.take());
+        // Also discard the partial file if the write failed (e.g. disk full).
+        let _ = fs::remove_file(&self.tmp);
     }
 }
 
@@ -307,6 +309,12 @@ pub fn begin_stream_cache(song_id: i64, quality: &Quality) -> Option<StreamSink>
     let tmp = dir.join(format!("{key}.{}.{seq}.part", std::process::id()));
     let file = fs::File::create(&tmp).ok()?;
     Some(StreamSink { file: Some(file), tmp, key, written: 0 })
+}
+
+impl CacheFile {
+    fn remove(&self) -> io::Result<()> {
+        if self.tier == 0 { remove_audio(&self.path) } else { fs::remove_file(&self.path) }
+    }
 }
 
 fn collect_cache_files(
@@ -395,6 +403,12 @@ fn list_audio_in(dir: &Path) -> Vec<CachedTrack> {
         .collect()
 }
 
+fn remove_audio(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    let _ = fs::remove_file(path.with_extension("meta"));
+    Ok(())
+}
+
 /// Delete cached audio tracks by key, never touching the protected one.
 /// Returns the number of bytes actually freed.
 pub fn delete_tracks(keys: &[String], protected_key: Option<&str>) -> u64 {
@@ -406,7 +420,7 @@ pub fn delete_tracks(keys: &[String], protected_key: Option<&str>) -> u64 {
         }
         let path = audio_path_in(&dir, key);
         if let Ok(meta) = fs::metadata(&path)
-            && fs::remove_file(&path).is_ok()
+            && remove_audio(&path).is_ok()
         {
             freed += meta.len();
         }
@@ -512,7 +526,7 @@ fn enforce_limit_in(
             if file.protected || file.size == 0 {
                 continue;
             }
-            if fs::remove_file(&file.path).is_ok() {
+            if file.remove().is_ok() {
                 total = total.saturating_sub(file.size);
                 file.size = 0;
             }
@@ -565,7 +579,7 @@ fn clear_unprotected_in(
         if file.protected || file.tier == 2 {
             continue;
         }
-        if fs::remove_file(&file.path).is_ok() {
+        if file.remove().is_ok() {
             total = total.saturating_sub(file.size);
             file.size = 0;
         }
@@ -666,7 +680,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "enji-audio-cache-{tag}-{}-{:016x}",
             std::process::id(),
