@@ -17,9 +17,9 @@
 mod imp {
     use block2::RcBlock;
     use objc2::{
-        class, define_class, msg_send, AnyThread, ClassType,
+        define_class, msg_send, AnyThread, ClassType,
         rc::Retained,
-        runtime::{AnyObject, Bool, NSObject, NSObjectProtocol},
+        runtime::{AnyObject, Bool, Class, NSObject, NSObjectProtocol},
     };
     use objc2_foundation::{NSDictionary, NSError, NSString};
     use std::{
@@ -93,8 +93,9 @@ mod imp {
             #[unsafe(method(sessionDidDeactivate:))]
             unsafe fn did_deactivate(&self, _session: *mut AnyObject) {
                 // Hand the session back to the new watch after a switch.
-                let session = session_of();
-                let _: () = unsafe { msg_send![&*session, activateSession] };
+                if let Some(session) = session_of() {
+                    let _: () = unsafe { msg_send![&*session, activateSession] };
+                }
             }
 
             #[unsafe(method(session:didReceiveApplicationContext:))]
@@ -140,13 +141,27 @@ mod imp {
         }
     );
 
-    fn session_of() -> Retained<NSObject> {
-        unsafe { msg_send![class!(WCSession), defaultSession] }
+    /// WatchConnectivity must be linked, or dyld never loads the framework
+    /// and the `WCSession` class is absent at runtime (the engine panicked
+    /// with "class WCSession could not be found" without this).
+    #[link(name = "WatchConnectivity", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// The session class, or `None` where the framework is absent
+    /// (never a panic: the app must open regardless).
+    fn wc_class() -> Option<&'static Class> {
+        Class::get("WCSession")
+    }
+
+    fn session_of() -> Option<Retained<NSObject>> {
+        let session: Retained<NSObject> = unsafe { msg_send![wc_class()?, defaultSession] };
+        Some(session)
     }
 
     /// Whether this device can link to its counterpart at all.
     pub fn supported() -> bool {
-        let supported: Bool = unsafe { msg_send![class!(WCSession), isSupported] };
+        let Some(cls) = wc_class() else { return false };
+        let supported: Bool = unsafe { msg_send![cls, isSupported] };
         supported.as_bool()
     }
 
@@ -157,7 +172,7 @@ mod imp {
         }
         let allocated = LinkDelegate::alloc().set_ivars(());
         let delegate: Retained<LinkDelegate> = unsafe { msg_send![super(allocated), init] };
-        let session = session_of();
+        let Some(session) = session_of() else { return };
         unsafe {
             let _: () = msg_send![&*session, setDelegate: &*delegate];
             let _: () = msg_send![&*session, activateSession];
@@ -171,8 +186,10 @@ mod imp {
     #[allow(dead_code)]
     pub fn push_context(json: &str) -> Result<(), String> {
         activate();
+        let Some(session) = session_of() else {
+            return Err(String::from("此设备没有手表连接"));
+        };
         let dict = to_nsdict(json);
-        let session = session_of();
         let mut error: *mut NSError = ptr::null_mut();
         let ok: Bool = unsafe {
             msg_send![&*session, updateApplicationContext: &*dict, error: &mut error]
@@ -212,7 +229,9 @@ mod imp {
                 }
             }));
         });
-        let session = session_of();
+        let Some(session) = session_of() else {
+            return Err(String::from("此设备没有手表连接"));
+        };
         // `sendMessage:replyHandler:errorHandler:` answers nothing itself;
         // the outcome arrives through one of the two blocks.
         let _: () = unsafe {
