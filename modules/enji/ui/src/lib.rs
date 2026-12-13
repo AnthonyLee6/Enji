@@ -3588,13 +3588,14 @@ pub fn tv_now_playing(
     }
 }
 
-/// The playing song on a watch: pure black to save the OLED panel, the
-/// song title and artists at top, a large transport with the circular
-/// progress around play/pause, and a scrubber. No lyrics, and no small
-/// buttons at the bottom — the space belongs to the song.
+/// The playing song on a watch: pure black for the OLED panel, the full
+/// song title at top, the large transport in the middle, the Digital Crown
+/// scrubbing the song, and three real buttons at the bottom: shuffle, the
+/// playback device, and the queue.
 #[component]
 pub fn watch_now_playing(
     app: enji::Client,
+    #[session] draft: MainDraft,
 ) -> impl View {
     ui! {
         Stack(variant: watch_black, appearance: dark) {
@@ -3621,34 +3622,60 @@ pub fn watch_now_playing(
                         }
                     }
                 } else {
-                    Column(gap: 4, padding_x: 8, align: center) {
-                        Row(gap: 6, padding_x: 4, padding_y: 4, align: center) {
-                            Column(gap: 2, align: center) {
-                                Text(content: song.name, style: headline, font_size: 17, bold: true, lines: 2, font_family: app.track_font)
-                                Text(content: song.artists, style: caption, font_size: 13, emphasis: secondary, lines: 1, font_family: app.track_font)
-                            }
-                            player_plugin_button(app: app, song: song)
+                    Column(gap: 6, padding_x: 10, align: center) {
+                        Column(gap: 2, align: center) {
+                            Text(content: song.name, style: headline, font_size: 16, bold: true, lines: 3, font_family: app.track_font)
+                            Text(content: song.artists, style: caption, font_size: 12, emphasis: secondary, lines: 1, font_family: app.track_font)
                         }
                         Spacer
-                        Row(gap: 14, align: center) {
-                            IconButton(id: watch_previous, icon: "backward.fill", height: 52, font_size: 22, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
+                        Row(gap: 16, align: center) {
+                            IconButton(id: watch_previous, icon: "backward.fill", height: 50, font_size: 21, prominence: plain, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
                             Stack(align: center) {
-                                Progress(style: ring, value: app.progress, total: 1, width: 84, stroke_width: 5, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" })
+                                Progress(style: ring, value: app.progress, total: 1, width: 86, stroke_width: 5, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" })
                                 Stack(nudge_key: app.cover_pulse_soft, nudge_scale: 1.04, nudge_motion: beat) {
                                     if app.playing {
-                                        IconButton(id: watch_pause, icon: "pause.fill", height: 64, font_size: 28, prominence: prominent, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
+                                        IconButton(id: watch_pause, icon: "pause.fill", height: 66, font_size: 30, prominence: prominent, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
                                     } else {
-                                        IconButton(id: watch_play, icon: "play.fill", height: 64, font_size: 28, prominence: prominent, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
+                                        IconButton(id: watch_play, icon: "play.fill", height: 66, font_size: 30, prominence: prominent, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
                                     }
                                 }
                             }
-                            IconButton(id: watch_next, icon: "forward.fill", height: 52, font_size: 22, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
+                            IconButton(id: watch_next, icon: "forward.fill", height: 50, font_size: 21, prominence: plain, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
                         }
-                        Column(gap: 2, padding_x: 14) {
-                            Slider(id: watch_scrub, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" }, label_hidden: true, current: app.progress, min: 0, max: 1) => app.seek(app.progress)
-                            bar_time(app: app)
+                        // Turn the Digital Crown to move within the song.
+                        Column(gap: 2, padding_x: 10) {
+                            NativeView(
+                                id: watch_scrub,
+                                label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" },
+                                swiftui: "scrub.swiftui.swift",
+                            ) {
+                                NativeText(
+                                    name: readout,
+                                    content: tr! { "zh-Hans" => "{elapsed} / {total}", "en" => "{elapsed} / {total}"; elapsed: app.elapsed, total: app.total },
+                                )
+                                NativeNumber(
+                                    id: progress,
+                                    label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" },
+                                    current: app.progress,
+                                    min: 0,
+                                    max: 1,
+                                ) => app.seek(app.progress)
+                            }
                         }
                         Spacer
+                        Row(gap: 12, padding_y: 2, align: center) {
+                            if app.mode == PlayMode::Shuffle {
+                                Stack(variant: tint) {
+                                    IconButton(id: watch_shuffle_on, icon: "shuffle", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "随机播放中", "en" => "Shuffling" }) => app.set_mode(PlayMode::RepeatAll)
+                                }
+                            } else {
+                                IconButton(id: watch_shuffle, icon: "shuffle", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" }) => app.set_mode(PlayMode::Shuffle)
+                            }
+                            IconButton(id: watch_route, icon: "airplay.audio", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "播放设备：{route}", "en" => "Playing on {route}"; route: app.audio_route }) => app.explain_play_route()
+                            PopoverButton(id: watch_queue, presented: draft.now_queue_open, label: tr! { "zh-Hans" => "歌曲列表", "en" => "Queue" }, icon: "music.note.list", font_size: 20, prominence: plain) {
+                                watch_queue_list(app: app)
+                            }
+                        }
                     }
                 }
             } else {
@@ -4623,42 +4650,16 @@ pub fn watch_companion_card(app: enji::Client) -> impl View {
     }
 }
 
-/// The iPhone app: the watch's settings page, nothing else. Sign in here,
-/// pick the sound quality, push it all to the watch, and clean the watch's
-/// cache from a screen large enough to read.
+/// The iPhone app: a minimal shell that carries Enji onto the watch. All
+/// the playing, the lists and the settings live on the watch itself.
 #[component]
 pub fn ios_watch_home(app: enji::Client) -> impl View {
     ui! {
         ScrollView(restore_key: "ios_watch") {
-            Column(gap: 16, padding_x: 20, padding_y: 16) {
-                Row(gap: 8, align: center) {
-                    Image(source: "assets/mark.png", width: 24, height: 24, label: tr! { "zh-Hans" => "Enji Music", "en" => "Enji Music" })
-                    Text(content: tr! { "zh-Hans" => "Enji 手表版", "en" => "Enji for Apple Watch" }, style: title3, bold: true)
-                }
-                if app.login == Login::In {
-                    Row(gap: 12, align: center) {
-                        Image(source: app.avatar, width: 44, height: 44, fit: cover, corner: 22, label: app.nickname)
-                        Column(gap: 1, align: leading) {
-                            Text(content: app.nickname, style: headline, lines: 1)
-                            Text(content: tr! { "zh-Hans" => "已登录，可同步到手表", "en" => "Signed in, ready to sync" }, style: caption, emphasis: secondary, lines: 1)
-                        }
-                        Spacer
-                    }
-                } else {
-                    Stack(variant: card) {
-                        Column(gap: 10, padding_x: 16, padding_y: 14, align: leading) {
-                            Text(content: tr! { "zh-Hans" => "登录网易云音乐", "en" => "Sign in to NetEase" }, style: subheadline, bold: true)
-                            Text(content: tr! { "zh-Hans" => "登录一次，手表上就不用再扫码。", "en" => "Sign in once; the watch needs no QR code." }, style: caption, emphasis: secondary, lines: 2)
-                            Button(id: ios_watch_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 44, width: fill) => app.sign_in()
-                        }
-                    }
-                }
-                watch_companion_card(app: app)
-                Stack(variant: card) {
-                    Column(gap: 8, padding_x: 16, padding_y: 12, align: leading) {
-                        quality_chips(app: app)
-                    }
-                }
+            Column(gap: 14, padding_x: 24, padding_y: 32, align: center) {
+                Image(source: "assets/mark.png", width: 48, height: 48, label: tr! { "zh-Hans" => "Enji Music", "en" => "Enji Music" })
+                Text(content: tr! { "zh-Hans" => "Enji 手表版", "en" => "Enji for Apple Watch" }, style: title3, bold: true)
+                Text(content: tr! { "zh-Hans" => "这个应用负责把 Enji 装到你的 Apple Watch。播放、歌单和全部设置都在手表上完成。", "en" => "This app carries Enji onto your Apple Watch. Playing, playlists and every setting live on the watch." }, style: caption, emphasis: secondary, lines: 4)
                 Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: caption, emphasis: secondary)
             }
         }
@@ -5807,21 +5808,7 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
             // and the cache stay on the watch itself.
             if app.login == Login::In {
                 Button(id: open_account, label: app.nickname, icon: "person.crop.circle", shape: capsule, height: 44, width: fill) => app.open_account()
-                if app.quality == Quality::Standard {
-                    Text(content: tr! { "zh-Hans" => "音质：标准（在手机上改）", "en" => "Quality: Standard (change on iPhone)" }, style: caption, emphasis: secondary, lines: 1)
-                }
-                if app.quality == Quality::Higher {
-                    Text(content: tr! { "zh-Hans" => "音质：较高（在手机上改）", "en" => "Quality: Higher (change on iPhone)" }, style: caption, emphasis: secondary, lines: 1)
-                }
-                if app.quality == Quality::Exhigh {
-                    Text(content: tr! { "zh-Hans" => "音质：极高（在手机上改）", "en" => "Quality: Very High (change on iPhone)" }, style: caption, emphasis: secondary, lines: 1)
-                }
-                if app.quality == Quality::Lossless {
-                    Text(content: tr! { "zh-Hans" => "音质：无损（在手机上改）", "en" => "Quality: Lossless (change on iPhone)" }, style: caption, emphasis: secondary, lines: 1)
-                }
-                if app.quality == Quality::Hires {
-                    Text(content: tr! { "zh-Hans" => "音质：Hi-Res（在手机上改）", "en" => "Quality: Hi-Res (change on iPhone)" }, style: caption, emphasis: secondary, lines: 1)
-                }
+                quality_chips(app: app)
             } else {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
                 Text(content: tr! { "zh-Hans" => "在手机 Enji 登录后可一键同步到这里", "en" => "Sign in on the iPhone to sync here in one tap" }, style: caption, emphasis: secondary, lines: 2)

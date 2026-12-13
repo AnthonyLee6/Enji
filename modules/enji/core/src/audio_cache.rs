@@ -31,6 +31,7 @@ use std::{
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const CAP_5GB: u64 = 5 * GIB;
 pub const CAP_8GB: u64 = 8 * GIB;
+pub const CAP_10GB: u64 = 10 * GIB;
 /// Always preserve at least 512 MiB of free device space for watchOS / host OS.
 pub const OS_FREE_RESERVE: u64 = 512 * 1024 * 1024;
 /// Minimum interval between automatic background cleanups when under cap.
@@ -66,13 +67,15 @@ pub fn limit_bytes(limit: &CacheLimit) -> u64 {
     match limit {
         CacheLimit::Gb5 => CAP_5GB,
         CacheLimit::Gb8 => CAP_8GB,
+        CacheLimit::Gb10 => CAP_10GB,
     }
 }
 
 pub fn parse_limit(raw: &str) -> CacheLimit {
     match raw {
         "Gb5" | "5G" | "5GB" => CacheLimit::Gb5,
-        _ => CacheLimit::Gb8,
+        "Gb8" | "8G" | "8GB" => CacheLimit::Gb8,
+        _ => CacheLimit::Gb10,
     }
 }
 
@@ -80,6 +83,7 @@ pub fn limit_key(limit: &CacheLimit) -> &'static str {
     match limit {
         CacheLimit::Gb5 => "Gb5",
         CacheLimit::Gb8 => "Gb8",
+        CacheLimit::Gb10 => "Gb10",
     }
 }
 
@@ -686,11 +690,14 @@ mod tests {
     fn cap_constants_and_persistence_roundtrip() {
         assert_eq!(limit_bytes(&CacheLimit::Gb5), 5 * 1024 * 1024 * 1024);
         assert_eq!(limit_bytes(&CacheLimit::Gb8), 8 * 1024 * 1024 * 1024);
+        assert_eq!(limit_bytes(&CacheLimit::Gb10), 10 * 1024 * 1024 * 1024);
         assert_eq!(parse_limit(limit_key(&CacheLimit::Gb5)), CacheLimit::Gb5);
         assert_eq!(parse_limit(limit_key(&CacheLimit::Gb8)), CacheLimit::Gb8);
-        assert_eq!(parse_limit("unknown"), CacheLimit::Gb8);
+        assert_eq!(parse_limit(limit_key(&CacheLimit::Gb10)), CacheLimit::Gb10);
+        assert_eq!(parse_limit("unknown"), CacheLimit::Gb10);
         assert_eq!(format_gb_cap(CAP_5GB), "5 GB");
         assert_eq!(format_gb_cap(CAP_8GB), "8 GB");
+        assert_eq!(format_gb_cap(CAP_10GB), "10 GB");
     }
 
     #[test]

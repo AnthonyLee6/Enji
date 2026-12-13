@@ -16,6 +16,7 @@
 use block2::RcBlock;
 use objc2::{
     AnyThread,
+    msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool, ProtocolObject},
 };
@@ -371,6 +372,30 @@ fn register_observers(
     }
 
     tokens
+}
+
+impl Output {
+    /// The name of the device the sound plays on right now (watch speaker
+    /// or a connected Bluetooth set), for the player's device button.
+    pub fn route_name() -> String {
+        let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
+            let session = AVAudioSession::sharedInstance();
+            let route: Retained<AnyObject> = msg_send![&*session, currentRoute];
+            let outputs: Retained<AnyObject> = msg_send![&*route, outputs];
+            let count: usize = msg_send![&*outputs, count];
+            if count == 0 {
+                return String::from("手表扬声器");
+            }
+            let first: *mut AnyObject = msg_send![&*outputs, objectAtIndex: 0usize];
+            let name: *mut NSString = msg_send![first, name];
+            if name.is_null() {
+                String::from("手表扬声器")
+            } else {
+                (&*name).to_string()
+            }
+        }));
+        outcome.unwrap_or_else(|_| String::from("输出设备"))
+    }
 }
 
 impl Output {

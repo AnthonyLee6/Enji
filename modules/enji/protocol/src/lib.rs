@@ -218,6 +218,8 @@ pub mod enji {
         Gb5,
         #[label(tr! { "zh-Hans" => "8 GB", "en" => "8 GB" })]
         Gb8,
+        #[label(tr! { "zh-Hans" => "10 GB", "en" => "10 GB" })]
+        Gb10,
     }
 
     /// What closing the window does, where the system has a place to stay.
@@ -1062,6 +1064,9 @@ pub mod enji {
         pub watch_cache_rows: Vec<WatchCacheRow>,
         /// The watch's cache listing has rows to show.
         pub has_watch_cache_rows: bool,
+        /// The audio device now playing, as the system reports it.
+        #[content]
+        pub audio_route: String,
         pub show_translation: bool,
         /// Readings above Japanese characters in lyrics.
         pub show_furigana: bool,
@@ -1307,6 +1312,10 @@ pub mod enji {
         fn play_queued(&mut self, index: i64) -> Result<(), CommandError>;
         /// Repeat all, repeat one, shuffle, and round again.
         fn next_mode(&mut self) -> Result<(), CommandError>;
+        /// Set the play mode outright (the watch's shuffle button).
+        fn set_mode(&mut self, mode: PlayMode) -> Result<(), CommandError>;
+        /// Say how to switch the playback device (watchOS has no in-app switcher).
+        fn explain_play_route(&mut self) -> Result<(), CommandError>;
         /// Show `panel` beside the cover; shown already, the lyrics again.
         fn show_panel(&mut self, panel: Panel) -> Result<(), CommandError>;
         /// On a phone: show `panel` in place of the cover; shown already, the

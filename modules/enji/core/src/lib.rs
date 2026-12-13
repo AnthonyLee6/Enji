@@ -38,7 +38,7 @@ use bern::{media::MediaSource, CommandError};
 use enji_kit::{convert, plays};
 use enji_protocol::enji::{
     self, Appearance, CloseAction, DesktopLyricEffect, Login, LyricAlign, LyricSize,
-    MiniWindowTheme, Panel, Playlist, Quality, Song, SongOrder, Source, State, TopRange,
+    MiniWindowTheme, Panel, PlayMode, Playlist, Quality, Song, SongOrder, Source, State, TopRange,
 };
 use net::Job;
 use std::sync::{
@@ -386,6 +386,12 @@ impl enji::Commands for EnjiEngine {
     }
     fn next_mode(&mut self) -> Result<(), CommandError> {
         self.submit(Job::NextMode)
+    }
+    fn set_mode(&mut self, mode: enji::PlayMode) -> Result<(), CommandError> {
+        self.submit(Job::SetMode(mode))
+    }
+    fn explain_play_route(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::ExplainPlayRoute)
     }
     fn show_panel(&mut self, panel: Panel) -> Result<(), CommandError> {
         self.submit(Job::ShowPanel(panel))
