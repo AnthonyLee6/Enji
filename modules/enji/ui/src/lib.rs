@@ -51,6 +51,8 @@ pub struct MainDraft {
     /// presentation bindings must not be shared.
     pub bar_queue_open: bool,
     pub now_queue_open: bool,
+    /// The playback-device quick menu on the watch's player.
+    pub now_route_open: bool,
     /// The lyric size and alignment popover in the full-screen player.
     pub lyric_display_open: bool,
     /// The lyric line the lyrics stand at.
@@ -3671,7 +3673,16 @@ pub fn watch_now_playing(
                             } else {
                                 IconButton(id: watch_shuffle, icon: "shuffle", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" }) => app.set_mode(PlayMode::Shuffle)
                             }
-                            IconButton(id: watch_route, icon: "airplay.audio", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "播放设备：{route}", "en" => "Playing on {route}"; route: app.audio_route }) => app.explain_play_route()
+                            // The device quick menu: what is playing now and
+                            // how to switch (watchOS keeps its AirPlay picker
+                            // in Control Center; apps get no route switcher).
+                            PopoverButton(id: watch_route, presented: draft.now_route_open, label: tr! { "zh-Hans" => "播放设备：{route}", "en" => "Playing on {route}"; route: app.audio_route }, icon: "airplay.audio", font_size: 20, prominence: plain) {
+                                Column(gap: 10, padding_x: 16, padding_y: 14, align: leading) {
+                                    Text(content: tr! { "zh-Hans" => "播放设备", "en" => "Playback Device" }, style: subheadline, bold: true)
+                                    Label(title: tr! { "zh-Hans" => "正在通过 {route} 播放", "en" => "Playing on {route}"; route: app.audio_route }, icon: "speaker.wave.2.fill", display: icon, font_size: 14)
+                                    Text(content: tr! { "zh-Hans" => "换耳机或音箱：在表盘上滑打开控制中心，点 AirPlay 图标选择。", "en" => "For headphones or a speaker: swipe up for Control Center and pick AirPlay." }, style: caption, emphasis: secondary, lines: 4)
+                                }
+                            }
                             PopoverButton(id: watch_queue, presented: draft.now_queue_open, label: tr! { "zh-Hans" => "歌曲列表", "en" => "Queue" }, icon: "music.note.list", font_size: 20, prominence: plain) {
                                 watch_queue_list(app: app)
                             }
@@ -5813,7 +5824,7 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
                 Text(content: tr! { "zh-Hans" => "在手机 Enji 登录后可一键同步到这里", "en" => "Sign in on the iPhone to sync here in one tap" }, style: caption, emphasis: secondary, lines: 2)
             }
-            // The disk cache: capped at 8 GB, and clearable now. The cap
+            // The disk cache: capped at 10 GB, and clearable now. The cap
             // itself needs no picker on the watch.
             Column(gap: 4, align: leading) {
                 Text(content: tr! { "zh-Hans" => "缓存", "en" => "Cache" }, style: subheadline, bold: true)

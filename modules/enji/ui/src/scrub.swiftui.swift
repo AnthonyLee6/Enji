@@ -3,9 +3,9 @@
 // turn calls back `setProgress`, which the worker debounces before seeking.
 import SwiftUI
 
-struct ScrubNativeView: View {
-    let props: ScrubNativeProps
-    let actions: ScrubNativeActions
+struct WatchScrubNativeView: View {
+    let props: WatchScrubNativeProps
+    let actions: WatchScrubNativeActions
     let theme: BernNativeTheme
 
     #if os(watchOS)

@@ -7127,7 +7127,7 @@ impl Worker {
         #[cfg(target_os = "watchos")]
         if self.last_route_poll.elapsed() >= Duration::from_secs(3) {
             self.last_route_poll = Instant::now();
-            let route = crate::watch_audio::route_name();
+            let route = crate::watch_audio::Output::route_name();
             if self.shared.read(|s| s.audio_route.clone()) != route {
                 self.shared.update(move |s| s.audio_route = route);
             }
