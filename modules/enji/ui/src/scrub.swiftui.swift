@@ -124,8 +124,14 @@ struct WatchScrubNativeView: View {
                 Spacer(minLength: 1)
                 HStack(spacing: gap) {
                     key("backward.fill", props.previousLabel, 48, 21, action: actions.previous)
-                    key(props.buffering ? "ellipsis" : (props.playing ? "pause.fill" : "play.fill"),
-                        props.toggleLabel, play, play * 0.43, main: true, action: actions.toggle)
+                    if props.buffering {
+                        ProgressView().tint(.black)
+                            .frame(width: play, height: play)
+                            .background(Circle().fill(amber))
+                    } else {
+                        key(props.playing ? "pause.fill" : "play.fill",
+                            props.toggleLabel, play, play * 0.43, main: true, action: actions.toggle)
+                    }
                     key("forward.fill", props.nextLabel, 48, 21, action: actions.next)
                 }
                 HStack(spacing: 6) {

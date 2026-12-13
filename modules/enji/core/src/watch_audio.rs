@@ -319,6 +319,8 @@ fn register_observers(
                         ev.needs_restart.store(true, Ordering::Release);
                         ev.needs_rebuild.store(true, Ordering::Release);
                     }
+                    // Setting our own category does not change the output device.
+                    Some(AVAudioSessionRouteChangeReason::CategoryChange) => return,
                     _ => {
                         ev.needs_restart.store(true, Ordering::Release);
                         ev.needs_rebuild.store(true, Ordering::Release);
@@ -443,14 +445,22 @@ impl Output {
 
         // Always re-activate AVAudioSession when waking from pause, route loss,
         // or AirPods being reclaimed from iPhone.
-        let session_ok = activate_session();
-        if !session_ok {
+        // Give a transient handoff one chance to settle. Never retry a
+        // disconnect or interruption as an implicit request to play aloud.
+        let unavailable = || self.events.pause_requested.load(Ordering::Acquire)
+            || self.events.interrupted.load(Ordering::Acquire);
+        let mut session_ok = !unavailable() && activate_session();
+        if !session_ok && !unavailable() {
+            std::thread::sleep(Duration::from_millis(350));
+            session_ok = !unavailable() && activate_session();
+        }
+        if !session_ok || unavailable() {
             self.events.needs_restart.store(true, Ordering::Release);
             self.events.needs_rebuild.store(true, Ordering::Release);
             return false;
         }
 
-        if needs_rebuild {
+        if needs_rebuild || self.events.needs_rebuild.load(Ordering::Acquire) {
             return self.rebuild_engine().is_ok();
         }
 

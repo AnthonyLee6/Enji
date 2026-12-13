@@ -1498,12 +1498,6 @@ fn run(
                 match start_with_pause(&mut output, &stream, volume, gain_db, false) {
                     Ok(next) => {
                         let woke = output.wake();
-                        #[cfg(target_os = "watchos")]
-                        let woke = if !woke {
-                            output.rebuild_engine().is_ok()
-                        } else {
-                            true
-                        };
                         sink = Some(next);
                         current = Some(token);
                         song = Some(stream);
@@ -1573,28 +1567,6 @@ fn run(
                     {
                         if woke {
                             active.play();
-                        } else if let Some(stream) = &song {
-                            let at = active.get_pos();
-                            drop(sink.take());
-                            match output
-                                .rebuild_engine()
-                                .map_err(StartError::Output)
-                                .and_then(|()| {
-                                    restore_on(&mut output, stream, volume, gain_db, at, false)
-                                }) {
-                                Ok(next) => {
-                                    sink = Some(next);
-                                }
-                                Err(_) => {
-                                    // Keep track paused at original position so user can retry cleanly.
-                                    suspended = Some(Suspended { at, paused: true });
-                                    report(&|s| {
-                                        s.external_pause = current;
-                                        s.error = Some("音频输出已断开，请连接 AirPods 后再点播放".to_string());
-                                        s.error_token = current;
-                                    });
-                                }
-                            }
                         } else {
                             active.pause();
                             report(&|s| {

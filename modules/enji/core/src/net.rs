@@ -1223,6 +1223,8 @@ struct Worker {
     resume: resume::Resume,
     /// Opened with the song left last time: how far it was, until it plays.
     left_at: Option<f64>,
+    // Do not show Play as successful while watchOS is still routing audio.
+    output_pending: Option<(u64, Instant)>,
     /// Where to go once the song that is starting has loaded.
     start_at: Option<f64>,
     /// The playlist the queue was started from; 0 for any other list.
@@ -1645,6 +1647,7 @@ pub async fn run(
         top_week: Vec::new(),
         resume: resume::Resume::default(),
         left_at: None,
+        output_pending: None,
         start_at: None,
         queue_list: 0,
         reported_at: Instant::now(),
@@ -3450,6 +3453,9 @@ impl Worker {
                 self.stream = Some(stream.clone());
                 let gain = self.shared.read(|s| self.normalization.gain_for_play(s.loudness_enabled, &s.loudness_provider));
                 self.audio.play(token, stream, gain);
+                if cfg!(target_os = "watchos") {
+                    self.output_pending = Some((token, Instant::now()));
+                }
                 let from = self.start_at.take().unwrap_or(0.0);
                 if from > 0.0 {
                     self.audio.seek(from);
@@ -3466,8 +3472,8 @@ impl Worker {
                 }
                 let shown = shown_lines(&self.lines);
                 self.shared.update(|s| {
-                    s.buffering = false;
-                    s.playing = true;
+                    s.buffering = cfg!(target_os = "watchos");
+                    s.playing = !s.buffering;
                     s.preview = preview;
                     if !format.is_empty() {
                         s.format = format;
@@ -3499,6 +3505,10 @@ impl Worker {
                     s.buffering = false;
                     s.playing = false;
                 });
+                if cfg!(target_os = "watchos") {
+                    self.paused = true;
+                    self.show_left(self.position, false);
+                }
                 self.normalization.incomplete();
                 self.tell_playback();
                 self.tell_loudness();
@@ -3709,6 +3719,7 @@ impl Worker {
         self.play_next_count = 0;
         self.shuffle.clear();
         self.position = 0.0;
+        self.output_pending = None;
         self.left_at = None;
         self.start_at = None;
         self.paused = false;
@@ -5928,6 +5939,7 @@ impl Worker {
         self.position = 0.0;
         self.seeking = None;
         self.paused = false;
+        self.output_pending = None;
         self.left_at = None;
         self.start_at = None;
         self.resume.update(&self.queue, index, 0.0, self.play_next_count);
@@ -7030,7 +7042,15 @@ impl Worker {
             self.audio.resume();
         }
         let playing = !self.paused;
-        self.shared.update(|s| s.playing = playing);
+        if playing && cfg!(target_os = "watchos") {
+            self.output_pending = Some((self.token, Instant::now()));
+            self.shared.update(|s| {
+                s.buffering = true;
+                s.playing = false;
+            });
+        } else {
+            self.shared.update(|s| s.playing = playing);
+        }
         self.report_to_room(false);
         self.show_now_playing(None);
         self.show_desktop_lyrics();
@@ -7149,6 +7169,29 @@ impl Worker {
         if let Some(message) = status.error {
             self.shared.fail(message);
         }
+        if let Some((token, since)) = self.output_pending {
+            if token != self.token || status.external_pause == Some(token) {
+                self.output_pending = None;
+            } else if status.error_token == Some(token) || since.elapsed() >= Duration::from_secs(18) {
+                self.output_pending = None;
+                self.paused = true;
+                if let Some(stream) = self.stream.take() { stream.cancel(); }
+                self.audio.stop();
+                self.show_left(self.position, true);
+                self.shared.update(|s| { s.buffering = false; s.playing = false; });
+                if status.error_token != Some(token) {
+                    self.shared.fail("连接超时，请检查耳机或网络后点播放重试");
+                }
+                self.show_now_playing(None);
+                self.tell_playback();
+                return;
+            } else if status.token == Some(token) && status.playing {
+                self.output_pending = None;
+                self.shared.update(|s| { s.buffering = false; s.playing = true; });
+                self.show_now_playing(Some(status.position));
+                self.tell_playback();
+            }
+        }
         // The system, AirPods or the phone took the audio away: the player
         // says paused, exactly as it now is, until the user plays again.
         if status.external_pause == Some(self.token) && !self.paused {
@@ -7156,6 +7199,7 @@ impl Worker {
             self.position = status.position;
             self.resume.place(self.at, status.position);
             self.shared.update(|s| {
+                s.buffering = false;
                 s.playing = false;
             });
             self.show_now_playing(None);
