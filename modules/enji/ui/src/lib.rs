@@ -51,8 +51,6 @@ pub struct MainDraft {
     /// presentation bindings must not be shared.
     pub bar_queue_open: bool,
     pub now_queue_open: bool,
-    /// The playback-device quick menu on the watch's player.
-    pub now_route_open: bool,
     /// The lyric size and alignment popover in the full-screen player.
     pub lyric_display_open: bool,
     /// The lyric line the lyrics stand at.
@@ -3602,90 +3600,34 @@ pub fn watch_now_playing(
     ui! {
         Stack(variant: watch_black, appearance: dark) {
             if let Some(song) = app.current {
-                if app.panel_open {
-                    Column(gap: 4, padding_x: 8) {
-                        Row(gap: 6, padding_x: 4, padding_y: 6, align: center) {
-                            Text(content: song.name, style: caption, bold: true, lines: 1, font_family: app.track_font)
-                            Spacer
-                            IconButton(id: watch_close_panel, icon: "chevron.down", height: 40, font_size: 16, label: tr! { "zh-Hans" => "收起", "en" => "Close" }) => app.toggle_panel(app.panel)
-                        }
-                        match app.panel {
-                            Panel::Lyrics => {
-                                // The watch has no lyrics page; the space
-                                // stays with the song.
-                                if window.watch {
-                                    Column {}
-                                } else {
-                                    lyrics(app: app)
-                                }
-                            }
-                            Panel::Comments => { comments_panel(app: app) }
-                            Panel::Details => { details_panel(app: app) }
-                        }
+                if draft.now_queue_open {
+                    Column(gap: 2) {
+                        Button(id: close_watch_queue, label: tr! { "zh-Hans" => "返回播放", "en" => "Now Playing" }, icon: "chevron.left", height: 38, shape: capsule) => draft.now_queue_open.set(false)
+                        ScrollView(restore_key: "watch_queue") { watch_queue_list(app: app) }
                     }
                 } else {
-                    Column(gap: 6, padding_x: 10, align: center) {
-                        Column(gap: 2, align: center) {
-                            Text(content: song.name, style: headline, font_size: 16, bold: true, lines: 3, font_family: app.track_font)
-                            Text(content: song.artists, style: caption, font_size: 12, emphasis: secondary, lines: 1, font_family: app.track_font)
-                        }
-                        Spacer
-                        Row(gap: 16, align: center) {
-                            IconButton(id: watch_previous, icon: "backward.fill", height: 50, font_size: 21, prominence: plain, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
-                            Stack(align: center) {
-                                Progress(style: ring, value: app.progress, total: 1, width: 86, stroke_width: 5, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" })
-                                Stack(nudge_key: app.cover_pulse_soft, nudge_scale: 1.04, nudge_motion: beat) {
-                                    if app.playing {
-                                        IconButton(id: watch_pause, icon: "pause.fill", height: 66, font_size: 30, prominence: prominent, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
-                                    } else {
-                                        IconButton(id: watch_play, icon: "play.fill", height: 66, font_size: 30, prominence: prominent, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
-                                    }
-                                }
-                            }
-                            IconButton(id: watch_next, icon: "forward.fill", height: 50, font_size: 21, prominence: plain, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
-                        }
-                        // Turn the Digital Crown to move within the song.
-                        Column(gap: 2, padding_x: 10) {
-                            NativeView(
-                                id: watch_scrub,
-                                label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" },
-                                swiftui: "scrub.swiftui.swift",
-                            ) {
-                                NativeText(
-                                    name: readout,
-                                    content: tr! { "zh-Hans" => "{elapsed} / {total}", "en" => "{elapsed} / {total}"; elapsed: app.elapsed, total: app.total },
-                                )
-                                NativeNumber(
-                                    id: progress,
-                                    label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" },
-                                    current: app.progress,
-                                    min: 0,
-                                    max: 1,
-                                ) => app.seek(app.progress)
-                            }
-                        }
-                        Spacer
-                        Row(gap: 12, padding_y: 2, align: center) {
-                            if app.mode == PlayMode::Shuffle {
-                                Stack(variant: tint) {
-                                    IconButton(id: watch_shuffle_on, icon: "shuffle", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "随机播放中", "en" => "Shuffling" }) => app.set_mode(PlayMode::RepeatAll)
-                                }
-                            } else {
-                                IconButton(id: watch_shuffle, icon: "shuffle", height: 46, font_size: 20, prominence: plain, label: tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" }) => app.set_mode(PlayMode::Shuffle)
-                            }
-                            // The device quick menu: what is playing now and
-                            // how to switch (watchOS keeps its AirPlay picker
-                            // in Control Center; apps get no route switcher).
-                            PopoverButton(id: watch_route, presented: draft.now_route_open, label: tr! { "zh-Hans" => "播放设备：{route}", "en" => "Playing on {route}"; route: app.audio_route }, icon: "airplay.audio", font_size: 20, prominence: plain) {
-                                Column(gap: 10, padding_x: 16, padding_y: 14, align: leading) {
-                                    Text(content: tr! { "zh-Hans" => "播放设备", "en" => "Playback Device" }, style: subheadline, bold: true)
-                                    Label(title: tr! { "zh-Hans" => "正在通过 {route} 播放", "en" => "Playing on {route}"; route: app.audio_route }, icon: "speaker.wave.2.fill", display: icon, font_size: 14)
-                                    Text(content: tr! { "zh-Hans" => "换耳机或音箱：在表盘上滑打开控制中心，点 AirPlay 图标选择。", "en" => "For headphones or a speaker: swipe up for Control Center and pick AirPlay." }, style: caption, emphasis: secondary, lines: 4)
-                                }
-                            }
-                            PopoverButton(id: watch_queue, presented: draft.now_queue_open, label: tr! { "zh-Hans" => "歌曲列表", "en" => "Queue" }, icon: "music.note.list", font_size: 20, prominence: plain) {
-                                watch_queue_list(app: app)
-                            }
+                    NativeView(id: watch_scrub, label: tr! { "zh-Hans" => "正在播放", "en" => "Now Playing" }, swiftui: "scrub.swiftui.swift") {
+                        NativeText(name: title, content: song.name)
+                        NativeText(name: artist, content: song.artists)
+                        NativeText(name: elapsed, content: app.elapsed)
+                        NativeText(name: total, content: app.total)
+                        NativeText(name: route, content: tr! { "zh-Hans" => "播放设备", "en" => "Audio Output" })
+                        NativeText(name: hint, content: tr! { "zh-Hans" => "按一下侧边按钮，在控制中心轻点 AirPlay 选择 AirPods 或手表扬声器。", "en" => "Press the side button and tap AirPlay in Control Center to select headphones or the watch speaker." })
+                        NativeValue(name: track, value: app.current_id)
+                        NativeValue(name: seconds, value: song.seconds)
+                        NativeValue(name: playing, value: app.playing)
+                        NativeValue(name: buffering, value: app.buffering)
+                        NativeValue(name: shuffled, value: app.mode == PlayMode::Shuffle)
+                        NativeAction(id: previous, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
+                        NativeAction(id: toggle, label: tr! { "zh-Hans" => "播放或暂停", "en" => "Play or pause" }) => app.toggle()
+                        NativeAction(id: next, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
+                        NativeAction(id: shuffle, label: tr! { "zh-Hans" => "随机播放", "en" => "Shuffle" }) => app.set_mode(PlayMode::Shuffle)
+                        NativeAction(id: repeat_all, label: tr! { "zh-Hans" => "列表循环", "en" => "Repeat All" }) => app.set_mode(PlayMode::RepeatAll)
+                        NativeAction(id: queue, label: tr! { "zh-Hans" => "歌曲列表", "en" => "Queue" }) => draft.now_queue_open.set(true)
+                        NativeNumber(id: progress, label: tr! { "zh-Hans" => "播放进度", "en" => "Progress" }, current: app.progress, min: 0, max: 1) => app.seek(app.progress)
+                        Fallback {
+                            Text(content: song.name, style: headline)
+                            Button(id: fallback_play, label: tr! { "zh-Hans" => "播放或暂停", "en" => "Play or pause" }) => app.toggle()
                         }
                     }
                 }
@@ -4564,33 +4506,33 @@ pub fn quality_chips(app: enji::Client) -> impl View {
     ui! {
         Column(gap: 8, align: leading) {
             Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, style: subheadline, bold: true)
-            Row(gap: 8) {
+            Column(gap: 5) {
                 if app.quality == Quality::Standard {
-                    Button(id: quality_standard_on, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, icon: "checkmark", shape: chip, prominence: prominent) => app.set_quality(Quality::Standard)
+                    Button(id: quality_standard_on, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Standard)
                 } else {
-                    Button(id: quality_standard, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, shape: chip) => app.set_quality(Quality::Standard)
+                    Button(id: quality_standard, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Standard)
                 }
                 if app.quality == Quality::Higher {
-                    Button(id: quality_higher_on, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, icon: "checkmark", shape: chip, prominence: prominent) => app.set_quality(Quality::Higher)
+                    Button(id: quality_higher_on, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Higher)
                 } else {
-                    Button(id: quality_higher, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, shape: chip) => app.set_quality(Quality::Higher)
+                    Button(id: quality_higher, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Higher)
                 }
                 if app.quality == Quality::Exhigh {
-                    Button(id: quality_exhigh_on, label: tr! { "zh-Hans" => "极高", "en" => "Very High" }, icon: "checkmark", shape: chip, prominence: prominent) => app.set_quality(Quality::Exhigh)
+                    Button(id: quality_exhigh_on, label: tr! { "zh-Hans" => "极高", "en" => "Very High" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Exhigh)
                 } else {
-                    Button(id: quality_exhigh, label: tr! { "zh-Hans" => "极高", "en" => "Very High" }, shape: chip) => app.set_quality(Quality::Exhigh)
+                    Button(id: quality_exhigh, label: tr! { "zh-Hans" => "极高", "en" => "Very High" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Exhigh)
                 }
             }
-            Row(gap: 8) {
+            Column(gap: 5) {
                 if app.quality == Quality::Lossless {
-                    Button(id: quality_lossless_on, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, icon: "checkmark", shape: chip, prominence: prominent) => app.set_quality(Quality::Lossless)
+                    Button(id: quality_lossless_on, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Lossless)
                 } else {
-                    Button(id: quality_lossless, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, shape: chip) => app.set_quality(Quality::Lossless)
+                    Button(id: quality_lossless, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Lossless)
                 }
                 if app.quality == Quality::Hires {
-                    Button(id: quality_hires_on, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, icon: "checkmark", shape: chip, prominence: prominent) => app.set_quality(Quality::Hires)
+                    Button(id: quality_hires_on, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Hires)
                 } else {
-                    Button(id: quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, shape: chip) => app.set_quality(Quality::Hires)
+                    Button(id: quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Hires)
                 }
             }
         }
@@ -5818,11 +5760,11 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
             // app onto the watch.
             if app.login == Login::In {
                 Button(id: open_account, label: app.nickname, icon: "person.crop.circle", shape: capsule, height: 44, width: fill) => app.open_account()
-                quality_chips(app: app)
             } else {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
                 Text(content: tr! { "zh-Hans" => "扫码登录后，播放、歌单和缓存都在手表上完成", "en" => "Sign in once; playing, playlists and the cache all live on the watch." }, style: caption, emphasis: secondary, lines: 2)
             }
+            quality_chips(app: app)
             // The disk cache: capped at 10 GB, and clearable now. The cap
             // itself needs no picker on the watch.
             Column(gap: 4, align: leading) {

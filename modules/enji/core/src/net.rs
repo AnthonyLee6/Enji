@@ -97,10 +97,7 @@ pub enum Job {
     PushWatchConfig,
     LoadWatchCache,
     DeleteWatchCache(String),
-    /// Set the play mode outright (the watch's shuffle button).
     SetMode(PlayMode),
-    /// Explain how to switch the playback device on a watch.
-    ExplainPlayRoute,
     SetOrder(SongOrder),
     SetOrderReversed(bool),
     SetShowPlays(bool),
@@ -545,9 +542,14 @@ fn state_from_settings(saved: &Value) -> State {
             "Higher" => Quality::Higher,
             "Lossless" => Quality::Lossless,
             "Hires" => Quality::Hires,
+            "" if cfg!(target_os = "watchos") => Quality::Higher,
             _ => Quality::Exhigh,
         },
-        cache_limit: audio_cache::parse_limit(pick("cache_limit").as_str()),
+        cache_limit: if cfg!(target_os = "watchos") {
+            CacheLimit::Gb10
+        } else {
+            audio_cache::parse_limit(pick("cache_limit").as_str())
+        },
         cache_usage: String::new(),
         cache_limit_text: String::new(),
         watch_supported: {
@@ -562,7 +564,6 @@ fn state_from_settings(saved: &Value) -> State {
         watch_cache_used: String::new(),
         watch_cache_rows: Vec::new(),
         has_watch_cache_rows: false,
-        audio_route: String::new(),
         show_translation: saved["show_translation"].as_bool().unwrap_or(true),
         show_furigana: saved["show_furigana"].as_bool().unwrap_or(true),
         lyric_size: parse_lyric_size(&pick("lyric_size")),
@@ -1263,12 +1264,6 @@ struct Worker {
     playing_key: Option<String>,
     /// The last automatic cache prune, so trimming never runs often.
     last_prune: Option<Instant>,
-    /// A seek asked for and not yet applied: the crown turns fast, the
-    /// player seeks once it settles.
-    seek_job: Option<(Instant, f64)>,
-    /// When the playback route was last read for the device button.
-    #[cfg_attr(not(target_os = "watchos"), allow(dead_code))]
-    last_route_poll: Instant,
     /// The songs the modules list: today's songs, what a search found in
     /// NetEase and in the local music.
     daily: Vec<Song>,
@@ -1671,8 +1666,6 @@ pub async fn run(
         play_opened: None,
         playing_key: None,
         last_prune: None,
-        seek_job: None,
-        last_route_poll: Instant::now(),
         daily: Vec::new(),
         results: Vec::new(),
         local_results: Vec::new(),
@@ -2001,13 +1994,7 @@ impl Worker {
             // Roaming has no modes: it goes on from song to song.
             Job::NextMode if self.in_fm() => {}
             Job::SetMode(mode) => {
-                if !self.in_fm() {
-                    self.set_mode(mode);
-                }
-            }
-            Job::ExplainPlayRoute => {
-                self.shared
-                    .tell("切换播放设备：在表盘上滑打开控制中心，点 AirPlay 图标选择");
+                if !self.in_fm() { self.set_mode(mode); }
             }
             Job::NextMode => {
                 let heart = self.can_heart();
@@ -2747,9 +2734,14 @@ impl Worker {
                 save_settings(s);
             }),
             Job::Seek(progress) => {
-                // The crown fires many times a second: hold the target and
-                // let the tick apply it once the turning settles.
-                self.seek_job = Some((Instant::now(), progress));
+                let length = self.shared.read(|s| s.current.as_ref().map_or(0.0, |song| song.seconds));
+                if self.left_at.is_some() {
+                    return self.show_left(progress.clamp(0.0, 1.0) * length, true);
+                }
+                self.audio.seek(progress.clamp(0.0, 1.0) * length);
+                self.show_now_playing(Some(progress.clamp(0.0, 1.0) * length));
+                self.moved_to(progress.clamp(0.0, 1.0) * length);
+                self.report_to_room(true);
             }
             Job::SeekLine(key) => {
                 if let Some(line) = self.lines.get(key as usize) {
@@ -3518,46 +3510,6 @@ impl Worker {
                 }
             }
         }
-    }
-
-    /// What the counterpart has for us: on the watch, the configuration the
-    /// phone pushed; on the phone, just keep the session alive.
-    #[cfg(any(target_os = "watchos", target_os = "ios"))]
-    fn watch_link_tick(&mut self) {
-        watch_link::activate();
-        #[cfg(target_os = "watchos")]
-        while let Some(payload) = watch_link::take_pending() {
-            self.apply_watch_config(&payload);
-        }
-    }
-
-    /// Configuration pushed from the phone: sign in with its cookie and
-    /// take its sound quality and playback switches.
-    #[cfg(target_os = "watchos")]
-    fn apply_watch_config(&mut self, payload: &str) {
-        let config: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-        if config["cookie"].as_str().is_some_and(|cookie| cookie.contains("MUSIC_U=")) {
-            let cookie = config["cookie"].as_str().unwrap_or("").to_string();
-            self.handle(Job::SignedIn(cookie));
-        }
-        let quality = match config["quality"].as_str() {
-            Some("Standard") => Some(Quality::Standard),
-            Some("Higher") => Some(Quality::Higher),
-            Some("Lossless") => Some(Quality::Lossless),
-            Some("Hires") => Some(Quality::Hires),
-            Some("Exhigh") => Some(Quality::Exhigh),
-            _ => None,
-        };
-        if let Some(quality) = quality {
-            self.handle(Job::SetQuality(quality));
-        }
-        if let Some(report) = config["report_listening"].as_bool() {
-            self.handle(Job::SetReportListening(report));
-        }
-        if let Some(loudness) = config["loudness_enabled"].as_bool() {
-            self.handle(Job::SetLoudnessEnabled(loudness));
-        }
-        self.shared.tell("已从手机同步设置");
     }
 
     /// Trim the cache back under its cap, off the worker thread. Runs at
@@ -7108,30 +7060,7 @@ impl Worker {
     /// Where the song is, its lyric line, and the next song when it ends.
     fn tick(&mut self) {
         self.sync_mini_window_open();
-        #[cfg(any(target_os = "watchos", target_os = "ios"))]
-        self.watch_link_tick();
-        // The crown settles: apply the held seek once the turning stops.
-        if let Some((at, progress)) = self.seek_job.filter(|(at, _)| at.elapsed() >= Duration::from_millis(260)) {
-            self.seek_job = None;
-            let length = self.shared.read(|s| s.current.as_ref().map_or(0.0, |song| song.seconds));
-            if self.left_at.is_some() {
-                self.show_left(progress.clamp(0.0, 1.0) * length, true);
-            } else {
-                self.audio.seek(progress.clamp(0.0, 1.0) * length);
-                self.show_now_playing(Some(progress.clamp(0.0, 1.0) * length));
-                self.moved_to(progress.clamp(0.0, 1.0) * length);
-                self.report_to_room(true);
-            }
-        }
-        // The device button shows what the system plays on right now.
-        #[cfg(target_os = "watchos")]
-        if self.last_route_poll.elapsed() >= Duration::from_secs(3) {
-            self.last_route_poll = Instant::now();
-            let route = crate::watch_audio::Output::route_name();
-            if self.shared.read(|s| s.audio_route.clone()) != route {
-                self.shared.update(move |s| s.audio_route = route);
-            }
-        }
+
         let ui_lang_now = bern::platform::ui_language();
         if ui_lang_now != self.ui_lang_observed {
             self.ui_lang_observed = ui_lang_now;

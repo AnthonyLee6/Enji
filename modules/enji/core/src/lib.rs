@@ -38,7 +38,7 @@ use bern::{media::MediaSource, CommandError};
 use enji_kit::{convert, plays};
 use enji_protocol::enji::{
     self, Appearance, CloseAction, DesktopLyricEffect, Login, LyricAlign, LyricSize,
-    MiniWindowTheme, Panel, PlayMode, Playlist, Quality, Song, SongOrder, Source, State, TopRange,
+    MiniWindowTheme, Panel, Playlist, Quality, Song, SongOrder, Source, State, TopRange,
 };
 use net::Job;
 use std::sync::{
@@ -200,7 +200,7 @@ impl enji::Commands for EnjiEngine {
             self.pending_auto_scan = Some(std::time::Instant::now());
             if let Err(err) = bern::platform::ask_all_files() {
                 self.pending_auto_scan = None;
-                let _ = self.submit(Job::Fail(format!("无法打开存储权限设置：{}", err.message)));
+                let _ = self.submit(Job::Fail(format!("鏃犳硶鎵撳紑瀛樺偍鏉冮檺璁剧疆锛歿}", err.message)));
             }
             return Ok(());
         }
@@ -389,9 +389,6 @@ impl enji::Commands for EnjiEngine {
     }
     fn set_mode(&mut self, mode: enji::PlayMode) -> Result<(), CommandError> {
         self.submit(Job::SetMode(mode))
-    }
-    fn explain_play_route(&mut self) -> Result<(), CommandError> {
-        self.submit(Job::ExplainPlayRoute)
     }
     fn show_panel(&mut self, panel: Panel) -> Result<(), CommandError> {
         self.submit(Job::ShowPanel(panel))
