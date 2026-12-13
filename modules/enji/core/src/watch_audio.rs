@@ -13,7 +13,7 @@
 //!   `AVAudioEngine` / `AVAudioSourceNode` and re-activating `AVAudioSession` on
 //!   user Play resumes cleanly from the exact playback position.
 
-use crate::watch_pcm::Pcm;
+use crate::{watch_pcm::Pcm, watch_session::SessionEvents};
 use block2::RcBlock;
 use objc2::{
     AnyThread,
@@ -42,7 +42,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{self, NonNull},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -53,35 +53,12 @@ const CHANNELS: u16 = 2;
 const RATE: u32 = 48_000;
 const LONG_FORM_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(6);
 
-struct WatchAudioEvents {
-    /// Set when the OS took audio away (AirPods pulled by iPhone, interruption began, etc.)
-    /// so the audio loop immediately pauses the sink and syncs UI state.
-    pause_requested: AtomicBool,
-    /// Set whenever session/engine state changed and must be re-verified before playing.
-    needs_restart: AtomicBool,
-    /// Set when `AVAudioEngine` should be cleanly torn down and recreated.
-    needs_rebuild: AtomicBool,
-    /// True while inside an active `AVAudioSessionInterruptionTypeBegan` window.
-    interrupted: AtomicBool,
-}
-
-impl WatchAudioEvents {
-    fn new() -> Self {
-        Self {
-            pause_requested: AtomicBool::new(false),
-            needs_restart: AtomicBool::new(false),
-            needs_rebuild: AtomicBool::new(false),
-            interrupted: AtomicBool::new(false),
-        }
-    }
-}
-
 /// The running watchOS output. Lives on the `enji-audio` thread.
 pub struct Output {
     controller: Arc<DynamicMixerController<f32>>,
     mixer: Arc<Pcm>,
     muted: Arc<AtomicBool>,
-    events: Arc<WatchAudioEvents>,
+    events: Arc<SessionEvents>,
     engine: Retained<AVAudioEngine>,
     _source: Retained<AVAudioSourceNode>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
@@ -113,42 +90,28 @@ fn notification_uint(note: &NSNotification, key: Option<&NSString>) -> Option<us
 fn activate_session() -> bool {
     let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
         let session = AVAudioSession::sharedInstance();
-        let mut long_form_ok = false;
-        if let (Some(category), Some(mode)) =
-            (AVAudioSessionCategoryPlayback, AVAudioSessionModeDefault)
-            && session
-                .setCategory_mode_routeSharingPolicy_options_error(
-                    category,
-                    mode,
-                    AVAudioSessionRouteSharingPolicy::LongFormAudio,
-                    AVAudioSessionCategoryOptions::empty(),
-                )
-                .is_ok()
-        {
-            let (tx, rx) = mpsc::channel::<bool>();
-            let tx = Arc::new(Mutex::new(Some(tx)));
-            let completion = RcBlock::new(move |activated: Bool, _err: *mut NSError| {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        let _ = sender.send(activated.as_bool());
-                    }
-                }));
-            });
-            session.activateWithOptions_completionHandler(
-                AVAudioSessionActivationOptions::empty(),
-                &completion,
-            );
-            long_form_ok = rx
-                .recv_timeout(LONG_FORM_ACTIVATE_TIMEOUT)
-                .unwrap_or(false);
+        let (Some(category), Some(mode)) =
+            (AVAudioSessionCategoryPlayback, AVAudioSessionModeDefault) else { return false };
+        if let Err(err) = session.setCategory_mode_routeSharingPolicy_options_error(
+            category,
+            mode,
+            AVAudioSessionRouteSharingPolicy::LongFormAudio,
+            AVAudioSessionCategoryOptions::empty(),
+        ) {
+            eprintln!("enji: watch playback category failed: {err}");
+            return false;
         }
-        if long_form_ok {
-            return true;
-        }
-        if let Some(category) = AVAudioSessionCategoryPlayback {
-            let _ = session.setCategory_error(category);
-        }
-        session.setActive_error(true).is_ok()
+        // Long-form activation lets watchOS select a reachable output. Falling
+        // back to setActive(true) here would discard the route-sharing policy.
+        let (tx, rx) = mpsc::channel();
+        let completion = RcBlock::new(move |active: Bool, _err: *mut NSError| {
+            let _ = tx.send(active.as_bool());
+        });
+        session.activateWithOptions_completionHandler(
+            AVAudioSessionActivationOptions::empty(),
+            &completion,
+        );
+        rx.recv_timeout(LONG_FORM_ACTIVATE_TIMEOUT).unwrap_or(false)
     }));
     outcome.unwrap_or(false)
 }
@@ -194,7 +157,7 @@ fn build_engine(
                             std::slice::from_raw_parts_mut(buffers[0].mData.cast::<f32>(), frames);
                         let right =
                             std::slice::from_raw_parts_mut(buffers[1].mData.cast::<f32>(), frames);
-                        if !is_muted && let Some(mut mix) = mixer.read() {
+                        if !is_muted && let Some(mut mix) = mixer.read(frames) {
                             for i in 0..frames {
                                 let l = mix.next().unwrap_or(0.0);
                                 let r = mix.next().unwrap_or(0.0);
@@ -224,7 +187,7 @@ fn build_engine(
                             buffers[0].mData.cast::<f32>(),
                             usable,
                         );
-                        if !is_muted && let Some(mut mix) = mixer.read() {
+                        if !is_muted && let Some(mut mix) = mixer.read(usable / ch) {
                             for frame in out.chunks_exact_mut(ch) {
                                 let l = mix.next().unwrap_or(0.0);
                                 let r = mix.next().unwrap_or(0.0);
@@ -268,7 +231,7 @@ fn build_engine(
 }
 
 fn register_observers(
-    events: &Arc<WatchAudioEvents>,
+    events: &Arc<SessionEvents>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let mut tokens = Vec::new();
@@ -283,13 +246,7 @@ fn register_observers(
                 let note_ref = unsafe { note.as_ref() };
                 let kind = notification_uint(note_ref, unsafe { AVAudioSessionInterruptionTypeKey });
                 if kind == Some(AVAudioSessionInterruptionType::Began.0) {
-                    ev.interrupted.store(true, Ordering::Release);
-                    ev.pause_requested.store(true, Ordering::Release);
-                    ev.needs_restart.store(true, Ordering::Release);
-                    wake_cb();
-                } else if kind == Some(AVAudioSessionInterruptionType::Ended.0) {
-                    ev.interrupted.store(false, Ordering::Release);
-                    ev.needs_restart.store(true, Ordering::Release);
+                    ev.interrupt();
                     wake_cb();
                 }
             }));
@@ -315,16 +272,12 @@ fn register_observers(
                         AVAudioSessionRouteChangeReason::OldDeviceUnavailable
                         | AVAudioSessionRouteChangeReason::NoSuitableRouteForCategory,
                     ) => {
-                        ev.pause_requested.store(true, Ordering::Release);
-                        ev.needs_restart.store(true, Ordering::Release);
-                        ev.needs_rebuild.store(true, Ordering::Release);
+                        ev.interrupt();
                     }
-                    // Setting our own category does not change the output device.
-                    Some(AVAudioSessionRouteChangeReason::CategoryChange) => return,
-                    _ => {
-                        ev.needs_restart.store(true, Ordering::Release);
-                        ev.needs_rebuild.store(true, Ordering::Release);
-                    }
+                    // The system can report our own category change or the
+                    // arrival of a different device while the engine is fine.
+                    // Hardware format changes have a dedicated notification.
+                    _ => return,
                 }
                 wake_cb();
             }));
@@ -344,8 +297,7 @@ fn register_observers(
         let wake_cb = Arc::clone(&wake);
         let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                ev.needs_restart.store(true, Ordering::Release);
-                ev.needs_rebuild.store(true, Ordering::Release);
+                ev.invalidate();
                 wake_cb();
             }));
         });
@@ -361,9 +313,7 @@ fn register_observers(
         let wake_cb = Arc::clone(&wake);
         let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                ev.pause_requested.store(true, Ordering::Release);
-                ev.needs_restart.store(true, Ordering::Release);
-                ev.needs_rebuild.store(true, Ordering::Release);
+                ev.interrupt();
                 wake_cb();
             }));
         });
@@ -381,14 +331,13 @@ impl Output {
         let (controller, source) = mixer::<f32>(CHANNELS, RATE);
         let mixer = Pcm::new(source)?;
         let muted = Arc::new(AtomicBool::new(false));
-        let events = Arc::new(WatchAudioEvents::new());
+        let events = Arc::new(SessionEvents::default());
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
 
         // Browsing playlists must not seize the AirPods or run an idle engine.
         // The first Play activates the session and starts the decoder.
         let (engine, source_node) = build_engine(Arc::clone(&mixer), Arc::clone(&muted))
             .inspect_err(|_| mixer.close())?;
-        events.needs_restart.store(true, Ordering::Release);
 
         let observers = register_observers(&events, wake);
 
@@ -412,7 +361,7 @@ impl Output {
 
     /// Tear down the old `AVAudioEngine` and spin up a fresh one attached to the
     /// exact same `rodio` mixer, preserving the playing song and its position.
-    pub fn rebuild_engine(&mut self) -> Result<(), String> {
+    fn rebuild_engine(&mut self) -> Result<(), String> {
         self.mixer.run(false);
         unsafe {
             self.engine.stop();
@@ -426,56 +375,37 @@ impl Output {
                 .startAndReturnError()
                 .map_err(|err| format!("音频引擎重启失败（{err}）"))?;
         }
-        self.mixer.run(true);
-        self.events.needs_restart.store(false, Ordering::Release);
-        self.events.needs_rebuild.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Re-activate `AVAudioSession` and ensure `AVAudioEngine` is genuinely
-    /// running, rebuilding it if a route/configuration/interruption broke it.
+    /// Called for play/resume, or after a stopped engine requests recovery.
     pub fn wake(&mut self) -> bool {
-        let needs_rebuild = self.events.needs_rebuild.load(Ordering::Acquire);
-        let needs_restart = self.events.needs_restart.load(Ordering::Acquire);
-        let running = unsafe { self.engine.isRunning() };
-
-        if running && !needs_restart && !needs_rebuild {
-            return true;
-        }
-
-        // Always re-activate AVAudioSession when waking from pause, route loss,
-        // or AirPods being reclaimed from iPhone.
-        // Give a transient handoff one chance to settle. Never retry a
-        // disconnect or interruption as an implicit request to play aloud.
-        let unavailable = || self.events.pause_requested.load(Ordering::Acquire)
-            || self.events.interrupted.load(Ordering::Acquire);
-        let mut session_ok = !unavailable() && activate_session();
-        if !session_ok && !unavailable() {
-            std::thread::sleep(Duration::from_millis(350));
-            session_ok = !unavailable() && activate_session();
-        }
-        if !session_ok || unavailable() {
-            self.events.needs_restart.store(true, Ordering::Release);
-            self.events.needs_rebuild.store(true, Ordering::Release);
+        if self.events.pause_pending() {
             return false;
         }
-
-        if needs_rebuild || self.events.needs_rebuild.load(Ordering::Acquire) {
-            return self.rebuild_engine().is_ok();
-        }
-
-        let started = unsafe {
-            self.engine.prepare();
-            self.engine.startAndReturnError().is_ok()
-        };
-        if started && unsafe { self.engine.isRunning() } {
-            self.mixer.run(true);
-            self.events.needs_restart.store(false, Ordering::Release);
+        if !self.is_broken() {
             return true;
         }
-
-        // Fallback: full engine rebuild if in-place start failed.
-        self.rebuild_engine().is_ok()
+        if !self.events.activate(activate_session, || std::thread::sleep(Duration::from_millis(350))) {
+            self.events.invalidate();
+            return false;
+        }
+        let rebuild = self.events.take_rebuild();
+        let started = !rebuild && unsafe {
+            self.engine.prepare();
+            self.engine.startAndReturnError().is_ok() && self.engine.isRunning()
+        };
+        if !started && let Err(err) = self.rebuild_engine() {
+            self.events.invalidate();
+            eprintln!("enji: {err}");
+            return false;
+        }
+        if self.events.pause_pending() || !self.is_engine_running() {
+            self.rest();
+            return false;
+        }
+        self.mixer.run(true);
+        true
     }
 
     /// Allow seek acknowledgement even when the hardware is paused.
@@ -499,23 +429,20 @@ impl Output {
 
     /// Consume any pending OS-initiated pause request (e.g. AirPods stolen by iPhone).
     pub fn take_pause_request(&self) -> bool {
-        self.events.pause_requested.swap(false, Ordering::AcqRel)
+        self.events.take_pause()
+    }
+
+    pub fn has_queued_audio(&self) -> bool {
+        self.mixer.has_audio()
     }
 
     /// True if an OS route/config/interruption event requires restarting/rebuilding.
     pub fn is_broken(&self) -> bool {
-        let running = unsafe { self.engine.isRunning() };
-        !running
-            || self.events.needs_restart.load(Ordering::Acquire)
-            || self.events.needs_rebuild.load(Ordering::Acquire)
+        !self.is_engine_running() || self.events.needs_rebuild()
     }
 
     /// True when the audio hardware engine is actually pulling samples right now.
     pub fn is_engine_running(&self) -> bool {
         unsafe { self.engine.isRunning() }
-    }
-
-    pub fn is_interrupted(&self) -> bool {
-        self.events.interrupted.load(Ordering::Acquire)
     }
 }

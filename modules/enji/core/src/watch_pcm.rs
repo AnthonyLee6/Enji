@@ -1,5 +1,5 @@
 //! Keep HTTP waits, codec work and rodio's seek acknowledgement off the
-//! AVAudioSourceNode callback. Stereo float samples, 3 x 20 ms at 48 kHz.
+//! AVAudioSourceNode callback. Stereo float samples, 20 ms blocks at 48 kHz.
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -7,10 +7,13 @@ use std::{
 };
 
 const BLOCK: usize = 960 * 2;
+const CAPACITY: usize = 6 * BLOCK;
+const PREROLL: usize = 3 * BLOCK;
 
 #[derive(Default)]
 struct State {
     samples: VecDeque<f32>,
+    primed: bool,
     running: bool,
     seeking: bool,
     closed: bool,
@@ -28,7 +31,7 @@ impl Pcm {
         mut source: impl Iterator<Item = f32> + Send + 'static,
     ) -> Result<Arc<Self>, String> {
         let pcm = Arc::new(Self::default());
-        pcm.lock().samples.reserve(3 * BLOCK);
+        pcm.lock().samples.reserve(CAPACITY);
         let worker = Arc::clone(&pcm);
         std::thread::Builder::new()
             .name("enji-pcm".into())
@@ -38,7 +41,7 @@ impl Pcm {
                 loop {
                     while !state.closed
                         && !state.seeking
-                        && (!state.running || state.samples.len() > 2 * BLOCK)
+                        && (!state.running || state.samples.len() > CAPACITY - BLOCK)
                     {
                         state = worker
                             .changed
@@ -81,6 +84,7 @@ impl Pcm {
         f(&mut state);
         state.epoch = state.epoch.wrapping_add(1);
         state.samples.clear();
+        state.primed = false;
         self.changed.notify_one();
     }
 
@@ -96,8 +100,21 @@ impl Pcm {
         self.update(|s| s.closed = true);
     }
 
-    pub fn read(&self) -> Option<Frames<'_>> {
-        let state = self.state.try_lock().ok()?;
+    /// A song may have left the decoder but still have a short audible tail.
+    pub fn has_audio(&self) -> bool {
+        self.lock().samples.iter().any(|&sample| sample != 0.0)
+    }
+
+    pub fn read(&self, frames: usize) -> Option<Frames<'_>> {
+        let mut state = self.state.try_lock().ok()?;
+        let needed = frames.saturating_mul(2).min(CAPACITY - BLOCK);
+        // After an underrun, let the decoder get ahead again instead of
+        // alternating fragments of sound and silence on each callback.
+        if state.samples.len() < needed || (!state.primed && state.samples.len() < PREROLL) {
+            state.primed = false;
+            return None;
+        }
+        state.primed = true;
         Some(Frames {
             state,
             changed: &self.changed,
@@ -119,7 +136,10 @@ impl Iterator for Frames<'_> {
 
 impl Drop for Frames<'_> {
     fn drop(&mut self) {
-        if self.state.samples.len() <= 2 * BLOCK {
+        if self.state.samples.is_empty() {
+            self.state.primed = false;
+        }
+        if self.state.samples.len() <= CAPACITY - BLOCK {
             self.changed.notify_one();
         }
     }
@@ -142,10 +162,28 @@ mod tests {
         .unwrap();
         pcm.run(true);
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(pcm.read().unwrap().next(), None);
+        assert!(pcm.read(512).is_none());
         pcm.run(false);
         pcm.close();
         resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn underrun_reprimes_and_seek_discards_old_audio() {
+        let pcm = Pcm::default();
+        pcm.lock().samples.extend([0.5; PREROLL - 2]);
+        assert!(pcm.read(512).is_none());
+        pcm.lock().samples.extend([0.5; 2]);
+        assert_eq!(pcm.read(1).unwrap().take(PREROLL - 2).count(), PREROLL - 2);
+        assert!(pcm.read(512).is_none());
+        assert!(pcm.read(1).is_none());
+        pcm.lock().samples.extend([0.2; PREROLL]);
+        assert_eq!(pcm.read(1).unwrap().next(), Some(0.5));
+        assert!(pcm.has_audio());
+        pcm.seek(true);
+        assert!(!pcm.has_audio());
+        pcm.seek(false);
+        assert!(pcm.read(1).is_none());
     }
 
     #[test]

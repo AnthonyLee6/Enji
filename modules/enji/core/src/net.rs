@@ -211,7 +211,8 @@ pub enum Job {
     OpenUser(i64),
     Back,
     SetDetailOverlay(bool),
-    Liked(Vec<i64>),
+    Liked { uid: i64, ids: Vec<i64> },
+    LikeFinished { uid: i64, song: i64, like: bool, ok: bool },
     DismissError,
     AddFolder(String),
     BeginMatching(Source, usize),
@@ -976,17 +977,6 @@ pub(crate) async fn song_url(client: &ApiClient, name: &str, id: &str, level: &s
     })
 }
 
-/// The level `song_url_v1` takes for `quality`.
-fn level(quality: Quality) -> &'static str {
-    match quality {
-        Quality::Standard => "standard",
-        Quality::Higher => "higher",
-        Quality::Exhigh => "exhigh",
-        Quality::Lossless => "lossless",
-        Quality::Hires => "hires",
-    }
-}
-
 /// Play a whole cached file on the watch: push it into a stream the way the
 /// network would, without touching the network. `false` when the file cannot
 /// be read, so the caller fetches the song instead.
@@ -1176,7 +1166,8 @@ struct Worker {
     comments_generation: u64,
     details_generation: u64,
     /// The songs the account likes.
-    liked: std::collections::HashSet<i64>,
+    liked: HashSet<i64>,
+    pending_likes: HashSet<i64>,
     /// The volume before muting, to come back to.
     unmuted: f64,
     /// The local library as it is kept.
@@ -1227,6 +1218,8 @@ struct Worker {
     output_pending: Option<(u64, Instant)>,
     /// Where to go once the song that is starting has loaded.
     start_at: Option<f64>,
+    /// Changing the encoding of a track isn't another play in history.
+    source_recorded: bool,
     /// The playlist the queue was started from; 0 for any other list.
     queue_list: i64,
     /// When the listening reports were last sent.
@@ -1621,6 +1614,7 @@ pub async fn run(
         comments_generation: 0,
         details_generation: 0,
         liked: Default::default(),
+        pending_likes: HashSet::new(),
         unmuted: if volume >= 1.0 { volume } else { 80.0 },
         library: local::Library::load(),
         downloaded: downloads::Index::load(),
@@ -1649,6 +1643,7 @@ pub async fn run(
         left_at: None,
         output_pending: None,
         start_at: None,
+        source_recorded: false,
         queue_list: 0,
         reported_at: Instant::now(),
         before_heart: None,
@@ -1801,6 +1796,7 @@ impl Worker {
                 enji_kit::set_cookie(None);
                 self.leave_room();
                 self.uid = 0;
+                self.pending_likes.clear();
                 self.listens.forget();
                 if self.in_heart_mode() {
                     self.set_mode(PlayMode::RepeatAll);
@@ -1838,6 +1834,10 @@ impl Worker {
                 self.fetch_account(true);
             }
             Job::Account(uid) => {
+                if self.uid != uid {
+                    self.liked.clear();
+                    self.pending_likes.clear();
+                }
                 self.uid = uid;
                 self.shared.update(|s| s.account_scroll_key = scroll_key("account", uid));
                 if std::mem::take(&mut self.fm_on_start_due) && self.shared.read(|s| s.fm_on_start && s.netease) {
@@ -1853,6 +1853,7 @@ impl Worker {
             }
             Job::AccountExpired => {
                 self.uid = 0;
+                self.pending_likes.clear();
                 self.heart_pending = None;
                 if self.in_heart_mode() {
                     self.set_mode(PlayMode::RepeatAll);
@@ -1886,8 +1887,26 @@ impl Worker {
                     self.report_listens();
                 }
             }
-            Job::Liked(ids) => {
-                self.liked = ids.into_iter().collect();
+            Job::LikeFinished { uid, song, like, ok } => {
+                if self.uid != uid || !self.pending_likes.remove(&song) { return; }
+                if !ok {
+                    if like { self.liked.remove(&song); } else { self.liked.insert(song); }
+                    self.shared.update(|s| {
+                        if s.current_id == song { s.current_liked = !like; }
+                    });
+                    self.show_now_playing(None);
+                    self.shared.fail(if like { "收藏没有成功" } else { "取消收藏没有成功" });
+                } else if let Some(id) = self.shared.read(|s| s.liked_list.as_ref().map(|list| list.id)) {
+                    self.mark_playlist_dirty(id);
+                }
+            }
+            Job::Liked { uid, ids } => {
+                if self.uid != uid { return; }
+                let mut confirmed = ids.into_iter().collect::<HashSet<_>>();
+                for id in &self.pending_likes {
+                    if self.liked.contains(id) { confirmed.insert(*id); } else { confirmed.remove(id); }
+                }
+                self.liked = confirmed;
                 let liked = &self.liked;
                 self.shared.update(|s| s.current_liked = liked.contains(&s.current_id));
                 self.show_now_playing(None);
@@ -2229,10 +2248,7 @@ impl Worker {
                     self.handle(Job::Open(open));
                 }
             }
-            Job::SetQuality(quality) => self.shared.update(|s| {
-                s.quality = quality;
-                save_settings(s);
-            }),
+            Job::SetQuality(quality) => self.set_quality(quality),
             Job::SetCacheLimit(limit) => {
                 self.shared.update(|s| {
                     s.cache_limit = limit;
@@ -3452,17 +3468,19 @@ impl Worker {
                 audio_cache::set_playing_marker(self.playing_key.as_deref());
                 self.stream = Some(stream.clone());
                 let gain = self.shared.read(|s| self.normalization.gain_for_play(s.loudness_enabled, &s.loudness_provider));
-                self.audio.play(token, stream, gain);
+                let from = self.start_at.take().unwrap_or(0.0);
+                self.audio.play(token, stream, gain, from);
                 if cfg!(target_os = "watchos") {
                     self.output_pending = Some((token, Instant::now()));
                 }
-                let from = self.start_at.take().unwrap_or(0.0);
                 if from > 0.0 {
+                    #[cfg(not(target_os = "watchos"))]
                     self.audio.seek(from);
                     self.moved_to(from);
                 }
-                if let Some(song) = self.queue.get(self.at).cloned() {
+                if !self.source_recorded && let Some(song) = self.queue.get(self.at).cloned() {
                     self.record(song);
+                    self.source_recorded = true;
                 }
                 // A local lookup can finish while its audio file is opening. Do not erase
                 // those lines with an empty Ready payload.
@@ -3516,7 +3534,7 @@ impl Worker {
                 self.speaker_lyrics();
                 self.shared.fail(message);
                 self.failures += 1;
-                if self.failures < 5 && self.queue.len() > 1 {
+                if self.start_at.is_none() && self.failures < 5 && self.queue.len() > 1 {
                     self.advance(true, false);
                 }
             }
@@ -4439,7 +4457,7 @@ impl Worker {
                     let _ = jobs.send(Job::DownloadProgress { id, progress: part.clamp(0.0, 1.0) });
                 }
             };
-            let job = match downloads::fetch(&client, &http, &song, level(quality), progress).await {
+            let job = match downloads::fetch(&client, &http, &song, audio_cache::quality_tag(&quality), progress).await {
                 Ok(path) => Job::Downloaded { song, path },
                 Err(message) => Job::DownloadFailed { id, message },
             };
@@ -5933,11 +5951,8 @@ impl Worker {
         self.room_song_ended = None;
         self.at = index;
         self.position = 0.0;
-        self.seeking = None;
         self.paused = false;
-        self.output_pending = None;
         self.left_at = None;
-        self.start_at = None;
         self.resume.update(&self.queue, index, 0.0, self.play_next_count);
         // More to come before the heart mode runs out.
         if song.id > 0 && index + 3 >= self.queue.len() && self.in_heart_mode() {
@@ -5946,22 +5961,14 @@ impl Worker {
         if index + 2 >= self.queue.len() && self.in_fm() {
             self.ask_fm();
         }
-        self.token += 1;
-        self.normalization.reset_track();
+        self.reset_source();
+        self.source_recorded = false;
         self.lines.clear();
-        self.audio.stop();
-        if let Some(stream) = self.stream.take() {
-            stream.cancel();
-        }
-        if let Some(reader) = self.local_reader.take() {
-            reader.stream.cancel();
-        }
         self.comments_for = 0;
         self.comments_page = 0;
         self.details_for = 0;
         self.comments_generation += 1;
         self.details_generation += 1;
-        let quality = self.shared.read(|s| s.quality.clone());
         let liked = self.liked.contains(&song.id);
         self.shared.update(|s| {
             // Only songs on NetEase have comments and details.
@@ -6006,6 +6013,63 @@ impl Worker {
         self.greet_plugins();
         self.fetch_now_artwork(&song);
         self.load_panel();
+        self.load_source(song);
+    }
+
+    fn reset_source(&mut self) {
+        self.seeking = None;
+        self.output_pending = None;
+        self.start_at = None;
+        self.token += 1;
+        self.normalization.reset_track();
+        self.audio.stop();
+        if let Some(stream) = self.stream.take() {
+            stream.cancel();
+        }
+        if let Some(reader) = self.local_reader.take() {
+            reader.stream.cancel();
+        }
+    }
+
+    fn set_quality(&mut self, quality: Quality) {
+        if self.shared.read(|s| s.quality == quality) {
+            return;
+        }
+        self.shared.update(|s| {
+            s.quality = quality;
+            save_settings(s);
+        });
+        if !cfg!(target_os = "watchos") || self.left_at.is_some() {
+            return;
+        }
+        let Some(song) = self.queue.get(self.at).filter(|song| {
+            song.id > 0 && song.file.is_empty() && self.shared.read(|s| s.current_id == song.id)
+        }).cloned() else { return };
+
+        // Invalidate old completions without changing the queue or restarting
+        // listening statistics, artwork requests, and playlist look-ahead.
+        let from = self.start_at.unwrap_or(self.position);
+        let previous = self.token;
+        self.reset_source();
+        if self.counted == previous { self.counted = self.token; }
+        if let Some((token, _)) = &mut self.now_artwork && *token == previous {
+            *token = self.token;
+        }
+        self.shared.update(|s| {
+            s.format.clear();
+            s.playing = false;
+            s.buffering = !self.paused;
+        });
+        if self.paused {
+            self.show_left(from, true);
+            return;
+        }
+        self.start_at = Some(from);
+        self.publish_queue();
+        self.load_source(song);
+    }
+
+    fn load_source(&mut self, song: Song) {
         let (client, http, jobs, token) = (enji_kit::client(), self.http.clone(), self.jobs.clone(), self.token);
         if !song.file.is_empty() {
             return self.start_local(song);
@@ -6018,9 +6082,7 @@ impl Worker {
         let by_word = self.shared.read(|s| s.word_lyrics);
         #[cfg(target_os = "watchos")]
         let cache_limit = self.shared.read(|s| s.cache_limit.clone());
-        // The play request consumes `quality`; the cache keeps its own copy.
-        #[cfg(target_os = "watchos")]
-        let cache_quality = quality.clone();
+        let quality = self.shared.read(|s| s.quality.clone());
         tokio::spawn(async move {
             let id = param(song.id);
             // A complete copy of this song at this quality is already on the
@@ -6029,14 +6091,22 @@ impl Worker {
             if audio_cache::lookup_audio(song.id, &quality).is_some_and(|path| start_cached(&path, token, &jobs)) {
                 return;
             }
+            #[cfg(target_os = "watchos")]
+            let mut cacheable = false;
             let url = async {
-                let r = song_url(&client, &song.name, &id, level(quality)).await?;
+                let r = song_url(&client, &song.name, &id, audio_cache::quality_tag(&quality)).await?;
                 let data = &r.body["data"][0];
                 let url = data["url"]
                     .as_str()
                     .map(str::to_string)
                     .ok_or_else(|| format!("《{}》暂时不能播放", song.name))?;
                 let preview = !data["freeTrialInfo"].is_null();
+                #[cfg(target_os = "watchos")]
+                {
+                    // Accounts and releases can be limited to a lower tier.
+                    // Never serve a fallback later as the requested encoding.
+                    cacheable = data["level"].as_str().is_none_or(|level| level == audio_cache::quality_tag(&quality));
+                }
                 // The service's gain/peak have no verified reference or units. Identify
                 // the actual encode, then measure it; never treat a song id as a master.
                 let key = loudness::online_key(song.id, data);
@@ -6085,15 +6155,15 @@ impl Worker {
             // Complete songs land in the watch's cache as they download, so a
             // replay costs no network and no battery.
             #[cfg(target_os = "watchos")]
-            let mut sink = if whole { audio_cache::begin_stream_cache(song.id, &cache_quality) } else { None };
+            let mut sink = if whole && cacheable { audio_cache::begin_stream_cache(song.id, &quality) } else { None };
             loop {
                 match response.chunk().await {
                     Ok(Some(chunk)) if !stream.cancelled() => {
+                        stream.push(&chunk);
                         #[cfg(target_os = "watchos")]
                         if let Some(sink) = &mut sink {
                             sink.write(&chunk);
                         }
-                        stream.push(&chunk);
                     }
                     Ok(Some(_)) => {
                         #[cfg(target_os = "watchos")]
@@ -6102,7 +6172,7 @@ impl Worker {
                     }
                     Ok(None) => {
                         stream.finish();
-                        if whole {
+                        if whole && stream.is_complete() && !stream.cancelled() {
                             #[cfg(target_os = "watchos")]
                             {
                                 let cached = sink.map(|s| s.finish()).unwrap_or(false);
@@ -6129,7 +6199,8 @@ impl Worker {
 
     /// A song from a local folder: read from its file, with the lyrics that
     /// come with it, or else those of the same song on NetEase.
-    fn start_local(&mut self, song: Song) {        let (jobs, token) = (self.jobs.clone(), self.token);
+    fn start_local(&mut self, song: Song) {
+        let (jobs, token) = (self.jobs.clone(), self.token);
         let file = match local::open_audio(&song.file) {
             Ok(file) => file,
             Err(e) => {
@@ -6869,9 +6940,11 @@ impl Worker {
     fn load_likes(&self) {
         let (client, jobs, uid) = (enji_kit::client(), self.jobs.clone(), self.uid);
         tokio::spawn(async move {
-            if let Ok(r) = client.likelist(&Query::new().param("uid", &param(uid))).await {
-                let ids = r.body["ids"].as_array().map(|all| all.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
-                let _ = jobs.send(Job::Liked(ids));
+            if let Ok(r) = client.likelist(&Query::new().param("uid", &param(uid))).await
+                && let Some(all) = r.body["ids"].as_array()
+            {
+                let ids = all.iter().filter_map(Value::as_i64).collect();
+                let _ = jobs.send(Job::Liked { uid, ids });
             }
         });
     }
@@ -6892,6 +6965,7 @@ impl Worker {
             self.show_now_playing(None);
             return self.shared.fail("登录后才能收藏歌曲");
         }
+        if self.pending_likes.contains(&song) { return; }
         let currently = self.liked.contains(&song);
         let like = want.unwrap_or(!currently);
         if like == currently {
@@ -6905,21 +6979,12 @@ impl Worker {
         }
         self.shared.update(|s| s.current_liked = like);
         self.show_now_playing(None);
-        let (client, shared, jobs, uid) = (enji_kit::client(), self.shared.clone(), self.jobs.clone(), self.uid);
+        self.pending_likes.insert(song);
+        let (client, jobs, uid) = (enji_kit::client(), self.jobs.clone(), self.uid);
         tokio::spawn(async move {
             let query = Query::new().param("id", &param(song)).param("like", if like { "true" } else { "false" });
-            let refused = match client.like(&query).await {
-                Ok(r) => r.body["code"].as_i64() != Some(200),
-                Err(_) => true,
-            };
-            if refused {
-                shared.fail(if like { "收藏没有成功" } else { "取消收藏没有成功" });
-            }
-            // What NetEase has, either way.
-            if let Ok(r) = client.likelist(&Query::new().param("uid", &param(uid))).await {
-                let ids = r.body["ids"].as_array().map(|all| all.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
-                let _ = jobs.send(Job::Liked(ids));
-            }
+            let ok = client.like(&query).await.is_ok_and(|r| r.body["code"].as_i64() == Some(200));
+            let _ = jobs.send(Job::LikeFinished { uid, song, like, ok });
         });
     }
 
@@ -7074,9 +7139,8 @@ impl Worker {
         self.desktop_lyrics();
     }
 
-    /// Where the song is, its lyric line, and the next song when it ends.
-    fn tick(&mut self) {
-        #[cfg(not(target_os = "watchos"))]
+    #[cfg(not(target_os = "watchos"))]
+    fn poll_desktop_settings(&mut self) {
         self.sync_mini_window_open();
 
         let ui_lang_now = bern::platform::ui_language();
@@ -7110,6 +7174,13 @@ impl Worker {
         if self.desktop_save_after.is_some_and(|at| Instant::now() >= at) {
             self.flush_desktop_style();
         }
+    }
+
+    /// Where the song is, its lyric line, and the next song when it ends.
+    fn tick(&mut self) {
+        #[cfg(not(target_os = "watchos"))]
+        self.poll_desktop_settings();
+
         // Media keys, headphones, Control Center and the like.
         for command in bern::now_playing::take_commands() {
             use bern::now_playing::Command;
@@ -7130,6 +7201,7 @@ impl Worker {
             }
         }
         // The desktop lyrics' bar; plugins' overlays have none.
+        #[cfg(not(target_os = "watchos"))]
         for (overlay, button) in bern::overlay::take_presses() {
             if overlay != "lyrics" {
                 continue;
@@ -7201,6 +7273,7 @@ impl Worker {
             self.show_now_playing(None);
             self.tell_playback();
         }
+        #[cfg(not(target_os = "watchos"))]
         if self.shared.read(|s| (s.usb_plugged, s.usb_refused, &s.usb_format) != (status.usb_plugged, status.usb_refused, &status.usb_format)) {
             self.shared.update(|s| {
                 s.usb_plugged = status.usb_plugged;
@@ -7223,7 +7296,7 @@ impl Worker {
             self.report_listens();
         }
         // The song left last time has not loaded: the player has no place.
-        if self.left_at.is_some() {
+        if self.left_at.is_some() || (cfg!(target_os = "watchos") && status.token != Some(self.token)) {
             return;
         }
         // A seek takes a while where the song has not downloaded yet: until
@@ -7836,6 +7909,22 @@ fn arrange(songs: &mut [Song], order: &SongOrder, reversed: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watch_quality_survives_restart_and_uses_a_distinct_source() {
+        use super::{Quality::*, audio_cache, initial_state, settings_value, state_from_settings};
+        let mut state = initial_state();
+        for (quality, level) in [
+            (Standard, "standard"), (Higher, "higher"), (Exhigh, "exhigh"),
+            (Lossless, "lossless"), (Hires, "hires"),
+        ] {
+            state.quality = quality;
+            let restored = state_from_settings(&settings_value(&state));
+            assert_eq!(restored.quality, state.quality);
+            assert_eq!(audio_cache::quality_tag(&restored.quality), level);
+            assert_eq!(audio_cache::cache_key(100, &restored.quality), format!("s100_{level}"));
+        }
+    }
+
     #[test]
     fn current_and_next_lyrics_keep_their_own_readings_and_clear_at_the_end() {
         let row = |key, text: &str, ruby: &str| super::LyricLine {

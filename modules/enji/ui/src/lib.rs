@@ -7,7 +7,7 @@
 use bern::prelude::*;
 use enji_protocol::enji::{
     self, DesktopLyricValue, Detail, Login, LowPowerMode, LyricAlign, LyricLine, LyricSize, Panel,
-    PlayMode, Source, TopRange,
+    PlayMode, Quality, Source, TopRange,
 };
 
 /// What a phone's own tab shows: its overview, or one of the lists it
@@ -3586,9 +3586,8 @@ pub fn tv_now_playing(
 }
 
 /// The playing song on a watch: pure black for the OLED panel, the full
-/// song title at top, the large transport in the middle, the Digital Crown
-/// scrubbing the song, and three real buttons at the bottom: shuffle, the
-/// playback device, and the queue.
+/// song title at top and large transport in the middle. The Crown adjusts
+/// local volume by default. Tap the time to scrub the song instead.
 #[component]
 pub fn watch_now_playing(
     app: enji::Client,
@@ -3608,12 +3607,13 @@ pub fn watch_now_playing(
                         NativeText(name: artist, content: song.artists)
                         NativeText(name: elapsed, content: app.elapsed)
                         NativeText(name: total, content: app.total)
-                        NativeText(name: route, content: tr! { "zh-Hans" => "播放设备", "en" => "Audio Output" })
-                        NativeText(name: hint, content: tr! { "zh-Hans" => "按一下侧边按钮，在控制中心轻点 AirPlay 选择 AirPods 或手表扬声器。", "en" => "Press the side button and tap AirPlay in Control Center to select headphones or the watch speaker." })
                         NativeValue(name: track, value: app.current_id)
                         NativeValue(name: seconds, value: song.seconds)
                         NativeValue(name: playing, value: app.playing)
                         NativeValue(name: buffering, value: app.buffering)
+                        NativeValue(name: liked, value: app.current_liked)
+                        NativeText(name: unlike, content: tr! { "zh-Hans" => "取消喜欢", "en" => "Unlike" })
+                        NativeAction(id: like, label: tr! { "zh-Hans" => "喜欢", "en" => "Like" }) => app.toggle_like()
                         NativeValue(name: shuffled, value: app.mode == PlayMode::Shuffle)
                         NativeAction(id: previous, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
                         NativeAction(id: toggle, label: tr! { "zh-Hans" => "播放或暂停", "en" => "Play or pause" }) => app.toggle()
@@ -5707,6 +5707,17 @@ pub fn web_ui_settings(app: enji::Client, #[session] draft: MainDraft) -> impl V
 }
 
 #[component]
+pub fn watch_quality_option(app: enji::Client, quality: Quality) -> impl View {
+    ui! {
+        if app.quality == quality {
+            Button(id: watch_quality_selected, label: quality, icon: "checkmark", prominence: prominent, shape: capsule, height: 44, width: fill) => app.set_quality(quality)
+        } else {
+            Button(id: watch_quality_option, label: quality, shape: capsule, height: 44, width: fill) => app.set_quality(quality)
+        }
+    }
+}
+
+#[component]
 pub fn watch_settings_list(app: enji::Client) -> impl View {
     ui! {
         // No heading of our own: the page title already sits at the top,
@@ -5721,10 +5732,17 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
                 Text(content: tr! { "zh-Hans" => "扫码登录后，播放、歌单和缓存都在手表上完成", "en" => "Sign in once; playing, playlists and the cache all live on the watch." }, style: caption, emphasis: secondary, lines: 2)
             }
-            Row(gap: 8, align: center) {
-                Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, font_size: 15, bold: true)
-                Spacer
-                Picker(id: watch_quality, label: tr! { "zh-Hans" => "音质", "en" => "Quality" }, label_hidden: true, selected: app.quality, style: menu) => app.set_quality(app.quality)
+            // Explicit commands avoid watchOS menu picker selection and focus issues.
+            Column(gap: 5, align: leading) {
+                Text(content: tr! { "zh-Hans" => "播放音质", "en" => "Audio Quality" }, font_size: 15, bold: true)
+                if app.format != "" {
+                    Text(content: tr! { "zh-Hans" => "当前音源 {format}", "en" => "Source: {format}"; format: app.format }, font_size: 12, emphasis: secondary, lines: 2)
+                }
+                watch_quality_option(app: app, quality: Quality::Standard)
+                watch_quality_option(app: app, quality: Quality::Higher)
+                watch_quality_option(app: app, quality: Quality::Exhigh)
+                watch_quality_option(app: app, quality: Quality::Lossless)
+                watch_quality_option(app: app, quality: Quality::Hires)
             }
             // The disk cache: capped at 10 GB, and clearable now. The cap
             // itself needs no picker on the watch.

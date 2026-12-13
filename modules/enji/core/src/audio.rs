@@ -18,7 +18,7 @@ use crate::usb_audio::{Exclusive, Plugged};
 use crate::watch_audio::Output;
 use rodio::{Sink, Source};
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{Layout, SampleBuffer, SignalSpec},
     codecs::{CodecParameters, Decoder as Codec, DecoderOptions},
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
@@ -898,6 +898,19 @@ impl Stream {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).receipt == Receipt::Complete
     }
 
+    /// Let the first cellular burst arrive before starting the decoder.
+    /// Only the audio worker waits. EOF, errors and track changes wake it.
+    #[cfg(any(target_os = "watchos", test))]
+    fn prebuffer(&self, budget: Duration) {
+        const START_BYTES: u64 = 96 * 1024;
+        let (lock, arrived) = &*self.inner;
+        let buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = buffer.total.unwrap_or(START_BYTES).min(START_BYTES) as usize;
+        let _result = arrived.wait_timeout_while(buffer, budget, |b| {
+            b.receipt == Receipt::Receiving && b.data.len() < target
+        });
+    }
+
     fn reader(&self) -> Reader {
         Reader { stream: self.clone(), at: 0 }
     }
@@ -1038,7 +1051,7 @@ struct Decoded {
     channels: u16,
     rate: u32,
     total: Option<Duration>,
-    samples: Vec<f32>,
+    samples: SampleBuffer<f32>,
     at: usize,
     /// Samples to drop after a seek, to land where it was asked.
     skip: usize,
@@ -1059,7 +1072,7 @@ impl Decoded {
             channels,
             rate,
             total,
-            samples: Vec::new(),
+            samples: SampleBuffer::new(0, SignalSpec::new_with_layout(rate, Layout::Stereo)),
             at: 0,
             skip: 0,
             low: 0.0,
@@ -1086,7 +1099,7 @@ impl Decoded {
             self.beats = Some(Beats::new(self.rate, BEAT_LEAD));
         }
         let (mut all, mut low) = (0.0f32, 0.0f32);
-        for frame in self.samples.chunks_exact(channels) {
+        for frame in self.samples.samples().chunks_exact(channels) {
             let mono = frame.iter().sum::<f32>() / channels as f32;
             self.low += alpha * (mono - self.low);
             all += mono * mono;
@@ -1117,11 +1130,16 @@ impl Decoded {
             match self.input.codec.decode(&packet) {
                 Ok(audio) => {
                     let spec = *audio.spec();
-                    let mut buffer = SampleBuffer::<f32>::new(audio.capacity() as u64, spec);
-                    buffer.copy_interleaved_ref(audio);
-                    self.channels = spec.channels.count() as u16;
+                    // Decode straight into a reusable interleaved packet.
+                    let channels = spec.channels.count();
+                    if channels == 0 || spec.rate == 0 { return false; }
+                    if audio.frames() == 0 { continue; }
+                    if audio.frames() * channels > self.samples.capacity() {
+                        self.samples = SampleBuffer::new(audio.capacity() as u64, spec);
+                    }
+                    self.samples.copy_interleaved_ref(audio);
+                    self.channels = channels as u16;
                     self.rate = spec.rate;
-                    self.samples = buffer.samples().to_vec();
                     #[cfg(not(target_os = "watchos"))]
                     self.meter();
                     self.at = self.skip.min(self.samples.len());
@@ -1145,7 +1163,7 @@ impl Iterator for Decoded {
         if self.at >= self.samples.len() && !self.refill() {
             return None;
         }
-        let sample = self.samples[self.at];
+        let sample = self.samples.samples()[self.at];
         self.at += 1;
         Some(sample)
     }
@@ -1184,7 +1202,7 @@ impl Source for Decoded {
 }
 
 enum Command {
-    Play(u64, Stream, f32),
+    Play(u64, Stream, f32, f64),
     Pause,
     Resume,
     Seek(f64),
@@ -1256,8 +1274,8 @@ impl Audio {
 
     /// Make one normalization decision for this play. Seeks and route changes
     /// keep it; a bit-perfect route bypasses it only while that route is used.
-    pub fn play(&self, token: u64, stream: Stream, gain_db: f32) {
-        let _ = self.commands.send(Command::Play(token, stream, gain_db));
+    pub fn play(&self, token: u64, stream: Stream, gain_db: f32, from: f64) {
+        let _ = self.commands.send(Command::Play(token, stream, gain_db, from));
     }
     pub fn pause(&self) {
         let _ = self.commands.send(Command::Pause);
@@ -1379,7 +1397,8 @@ fn restore_on(
     if mute_during_seek {
         output.mute(true);
     }
-    if output.wake() {
+    let woke = output.wake();
+    if woke {
         if need_seek && !output.is_broken() {
             let _ = seek_sink(output, &sink, at);
         }
@@ -1392,6 +1411,9 @@ fn restore_on(
     if mute_during_seek {
         output.mute(false);
     }
+    if cfg!(target_os = "watchos") && !woke {
+        return Err(StartError::Output("无法恢复音频输出".into()));
+    }
     Ok(sink)
 }
 
@@ -1399,13 +1421,13 @@ fn restore_on(
 /// `Play`/`Stop` commands instead of blocking on stale decoders.
 fn coalesce_command(first: Command, commands: &mpsc::Receiver<Command>) -> Command {
     let mut current = first;
-    if !matches!(current, Command::Play(_, _, _) | Command::Stop) {
+    if !matches!(current, Command::Play(..) | Command::Stop) {
         return current;
     }
     while let Ok(next) = commands.try_recv() {
         match next {
-            Command::Play(_, _, _) | Command::Stop => {
-                if let Command::Play(_, old_stream, _) = current {
+            Command::Play(..) | Command::Stop => {
+                if let Command::Play(_, old_stream, ..) = current {
                     old_stream.cancel();
                 }
                 current = next;
@@ -1480,7 +1502,7 @@ fn run(
             .recv_timeout(Duration::from_millis(30))
             .map(|cmd| coalesce_command(cmd, &commands));
         match received {
-            Ok(Command::Play(token, stream, requested)) => {
+            Ok(Command::Play(token, stream, requested, from)) => {
                 #[cfg(target_os = "watchos")]
                 if current.is_some() {
                     output.rest();
@@ -1490,13 +1512,31 @@ fn run(
                 song = None;
                 suspended = None;
                 gain_db = requested;
+                #[cfg(target_os = "watchos")]
+                stream.prebuffer(Duration::from_millis(1100));
                 if stream.cancelled() {
                     output.rest();
                     continue;
                 }
                 output.refresh_before_play();
-                match start_with_pause(&mut output, &stream, volume, gain_db, false) {
+                let seek_first = cfg!(target_os = "watchos") && from > 0.0;
+                match start_with_pause(&mut output, &stream, volume, gain_db, seek_first) {
                     Ok(next) => {
+                        // The watch's PCM worker can seek while hardware is off.
+                        // Never play the intro when resuming or changing quality.
+                        if seek_first {
+                            if !seek_sink(&output, &next, Duration::from_secs_f64(from)) {
+                                if !stream.cancelled() {
+                                    report(&|s| {
+                                        s.error = Some("暂时无法恢复播放进度，请重试".into());
+                                        s.error_token = Some(token);
+                                    });
+                                }
+                                continue;
+                            }
+                            next.play();
+                        }
+                        if stream.cancelled() { continue; }
                         let woke = output.wake();
                         sink = Some(next);
                         current = Some(token);
@@ -1588,9 +1628,7 @@ fn run(
                     {
                         if let Some(stream) = &song {
                             let at = saved.at;
-                            if output.wake()
-                                && let Ok(next) =
-                                    restore_on(&mut output, stream, volume, gain_db, at, false)
+                            if let Ok(next) = restore_on(&mut output, stream, volume, gain_db, at, false)
                             {
                                 sink = Some(next);
                                 suspended = None;
@@ -1694,37 +1732,9 @@ fn run(
                 moving = output.moved();
             }
             #[cfg(target_os = "watchos")]
-            Ok(Command::WatchAudioEvent) => {
-                if output.take_pause_request() {
-                    if let Some(active) = &sink {
-                        if !active.is_paused() {
-                            active.pause();
-                        }
-                        output.rest();
-                        report(&|s| {
-                            s.external_pause = current;
-                        });
-                    } else if let Some(saved) = &mut suspended {
-                        saved.paused = true;
-                        report(&|s| {
-                            s.external_pause = current;
-                        });
-                    }
-                } else if let Some(active) = &sink
-                    && !active.is_paused()
-                    && !output.is_interrupted()
-                    && output.is_broken()
-                {
-                    // Route/configuration changed while actively playing (e.g. sample rate shift or new device).
-                    if !output.wake() {
-                        active.pause();
-                        output.rest();
-                        report(&|s| {
-                            s.external_pause = current;
-                        });
-                    }
-                }
-            }
+            // Wakes recv_timeout. A single handler below also covers events
+            // arriving during activation, seeks and other slow commands.
+            Ok(Command::WatchAudioEvent) => {}
             Ok(Command::Stop) => {
                 if sink.take().is_some() {
                     output.rest();
@@ -1750,30 +1760,17 @@ fn run(
         }
         #[cfg(target_os = "watchos")]
         {
-            if output.take_pause_request() {
-                if let Some(active) = &sink {
-                    if !active.is_paused() {
-                        active.pause();
-                    }
-                    output.rest();
-                    report(&|s| {
-                        s.external_pause = current;
-                    });
-                }
-            } else if let Some(active) = &sink
-                && !active.is_paused()
-                && !active.empty()
-                && !output.is_interrupted()
-                && !output.is_engine_running()
-            {
-                // Watchdog: AVAudioEngine stopped unexpectedly while sink thinks it is playing.
-                if !output.wake() {
+            let pause = output.take_pause_request();
+            if let Some(active) = &sink {
+                let recover = !pause && !active.is_paused() && !active.empty() && !output.is_engine_running();
+                if pause || (recover && !output.wake()) {
                     active.pause();
                     output.rest();
-                    report(&|s| {
-                        s.external_pause = current;
-                    });
+                    report(&|s| s.external_pause = current);
                 }
+            } else if pause && let Some(saved) = &mut suspended {
+                saved.paused = true;
+                report(&|s| s.external_pause = current);
             }
         }
         if looked.elapsed() >= LOOK_AGAIN {
@@ -1867,9 +1864,12 @@ fn run(
                     let engine_ok = output.is_engine_running();
                     #[cfg(not(target_os = "watchos"))]
                     let engine_ok = true;
+                    #[cfg(target_os = "watchos")]
+                    let finished = sink.empty() && engine_ok && !output.has_queued_audio();
+                    #[cfg(not(target_os = "watchos"))]
+                    let finished = sink.empty() && !output.is_broken();
                     now.playing = !sink.is_paused() && !sink.empty() && engine_ok;
-                    if sink.empty()
-                        && !output.is_broken()
+                    if finished
                         && let Some(token) = current.take()
                     {
                         now.ended = Some(token);
@@ -1899,6 +1899,25 @@ fn run(
 mod tests {
     use super::{Decoded, Stream};
     use rodio::source::UniformSourceIterator;
+
+    #[test]
+    fn watch_prebuffer_wakes_for_data_eof_error_and_cancellation() {
+        use std::{sync::mpsc, time::Duration};
+        for action in [Stream::cancel, Stream::finish, Stream::fail, |s: &Stream| s.push(&[0; 3])] {
+            let stream = Stream::new(Some(4));
+            stream.push(&[1]);
+            let worker = stream.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                worker.prebuffer(Duration::from_secs(5));
+                let _ = tx.send(());
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(5)).is_err());
+            action(&stream);
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        Stream::new(None).prebuffer(Duration::ZERO);
+    }
 
     /// Two seconds of a 440 Hz tone at 44.1 kHz as a WAV, the right channel
     /// half as loud as the left.

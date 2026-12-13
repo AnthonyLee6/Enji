@@ -35,6 +35,8 @@ mod watch_link;
 mod watch_audio;
 #[cfg(any(target_os = "watchos", test))]
 mod watch_pcm;
+#[cfg(any(target_os = "watchos", test))]
+mod watch_session;
 
 use bern::{media::MediaSource, CommandError};
 use enji_kit::{convert, plays};
