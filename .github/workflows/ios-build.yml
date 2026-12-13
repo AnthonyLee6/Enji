@@ -1,51 +1,16 @@
 name: Build iOS (iPhone companion)
-
-on:
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   package-ios:
-    name: iPhone (iOS)
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ios
-          workspaces: . -> target
-          cache-on-failure: true
-
-      # Targets that embed the WebUI compile the browser page to WebAssembly.
-      - name: WebUI target
-        run: rustup target add wasm32-unknown-unknown
-
-      # The simulator build, then the device build the .ipa holds.
-      - name: iOS targets
-        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-
-      # Keep the CLI on the exact framework commit pinned by Cargo.toml.
-      - name: Bern
-        shell: bash
-        run: |
-          rev=$(sed -n '/^bern = /s/.*rev = "\([^"]*\)".*/\1/p' Cargo.toml)
-          test -n "$rev"
-          cargo install --locked --force --git https://github.com/AimesSoft/Bern.git --rev "$rev" bern-cli
-
-      - name: Package iOS IPA
-        run: bern package --target ios
-
-      - name: Show dist
-        run: ls -lh target/bern/dist/
-
+      - name: Build lightweight iPhone host
+        run: bash shell/iphone/package.sh
       - uses: actions/upload-artifact@v4
         with:
           name: enji-ios
-          path: target/bern/dist/*
+          path: Enji-*-ios.ipa
           if-no-files-found: error
