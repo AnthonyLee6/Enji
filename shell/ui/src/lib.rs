@@ -126,7 +126,19 @@ style! {
 
     Row.watch_row { padding_x: 10, padding_y: 8 }
     #[target(watchos)]
-    Row.watch_row { padding_x: 10, padding_y: 9 }
+    Row.watch_row { padding_x: 7, padding_y: 6 }
+
+    Button.watch_album {
+        background: color(light: "#F2F2F4", dark: "#141416"),
+        corner: 16,
+        pressed: scale(0.96, press),
+        settle: snappy,
+    }
+    Stack.watch_favourite {
+        background: color(light: "#FF9029", dark: "#FF9029"),
+        foreground: color(light: "#150C03", dark: "#150C03"),
+        corner: 13,
+    }
 
     // The settings' cards, and the cover's place while nothing plays.
     Stack.card {
@@ -619,9 +631,9 @@ pub fn watch_shell(
                                 }
                             } => nav.page.set(Page::Playing)
                             if app.playing {
-                                IconButton(id: watch_mini_pause, icon: "pause.fill", font_size: 17, height: 38, prominence: plain, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
+                                IconButton(id: watch_mini_pause, icon: "pause.fill", font_size: 18, height: 44, prominence: plain, label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }) => app.toggle()
                             } else {
-                                IconButton(id: watch_mini_play, icon: "play.fill", font_size: 17, height: 38, prominence: plain, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
+                                IconButton(id: watch_mini_play, icon: "play.fill", font_size: 18, height: 44, prominence: plain, label: tr! { "zh-Hans" => "播放", "en" => "Play" }) => app.toggle()
                             }
                         }
                     }

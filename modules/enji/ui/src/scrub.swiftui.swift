@@ -22,7 +22,7 @@ private struct EnjiTitle: View {
                 let t = tick.date.timeIntervalSince(start).truncatingRemainder(dividingBy: span * 2)
                 let x = min(travel, CGFloat(max(0, min(t, 2 * span - t) - 0.8) * 24))
                 Text(verbatim: text)
-                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .font(.system(size: 18, weight: .bold, design: .rounded))
                     .fixedSize()
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
                     .offset(x: travel > 0 ? (still ? 0 : -x) : (area.size.width - width) / 2)
@@ -41,7 +41,8 @@ private struct EnjiOutput: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 10) {
-                Image(systemName: "airplayaudio").font(.title2).foregroundStyle(.orange)
+                Image(systemName: output.lowercased().contains("airpods") ? "airpods" : "airplayaudio")
+                    .font(.system(size: 34, weight: .medium)).foregroundStyle(.orange)
                 Text(verbatim: output.isEmpty ? props.route : output).font(.headline)
                 Text(verbatim: props.hint).font(.footnote).foregroundStyle(.secondary)
             }.multilineTextAlignment(.center).padding(.horizontal, 6)
@@ -98,8 +99,20 @@ struct WatchScrubNativeView: View {
             Image(systemName: icon)
                 .font(.system(size: glyph, weight: .semibold))
                 .foregroundStyle(main ? Color.black : (active ? amber : Color.white))
+                .offset(x: icon == "play.fill" ? 1.5 : 0)
                 .frame(width: size, height: size)
-                .background(Circle().fill(main ? amber : (active ? amber.opacity(0.17) : Color.clear)))
+                .background {
+                    if main {
+                        Circle().fill(LinearGradient(
+                            colors: [Color(red: 1, green: 0.74, blue: 0.30), amber,
+                                     Color(red: 1, green: 0.40, blue: 0.07)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing))
+                    } else if active {
+                        Circle().fill(amber.opacity(0.17))
+                    } else if size >= 48 {
+                        Circle().fill(Color(white: 0.105))
+                    }
+                }
                 .contentShape(Circle())
         }.buttonStyle(.plain).accessibilityLabel(Text(verbatim: label))
     }
@@ -112,7 +125,7 @@ struct WatchScrubNativeView: View {
 
     var body: some View {
         GeometryReader { area in
-            let play = min(66, max(46, min(area.size.height - 114, area.size.width - 108)))
+            let play: CGFloat = min(64, max(48, min(area.size.height - 116, area.size.width - 108)))
             let gap = max(0, min(12, (area.size.width - play - 96) / 2))
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
@@ -139,8 +152,8 @@ struct WatchScrubNativeView: View {
                     Text(verbatim: "/").foregroundStyle(.tertiary)
                     Text(verbatim: props.total).foregroundStyle(.secondary)
                 }
-                .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
-                .lineLimit(1).minimumScaleFactor(0.8).frame(height: 22)
+                .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.8).frame(height: 24)
                 Spacer(minLength: 0)
                 HStack(spacing: min(15, max(2, (area.size.width - 144) / 2))) {
                     key("shuffle", props.shuffled ? props.repeatAllLabel : props.shuffleLabel,

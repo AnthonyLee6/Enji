@@ -4988,6 +4988,7 @@ impl Worker {
                     let mut subscribed = Vec::new();
                     for one in r.body["playlist"].as_array().into_iter().flatten() {
                         let is_creator = one["creator"]["userId"].as_i64() == Some(id);
+                        if cfg!(target_os = "watchos") && !is_creator { continue; }
                         let list = Playlist {
                             owned: is_creator && self_uid != 0 && self_uid == id,
                             liked: is_creator && one["specialType"].as_i64() == Some(5),
@@ -5208,12 +5209,7 @@ impl Worker {
                             .as_array()
                             .map(|all| {
                                 all.iter()
-                                    .map(|one| Playlist {
-                                        owned: one["creator"]["userId"].as_i64() == Some(uid),
-                                        // NetEase marks the account's liked songs so.
-                                        liked: one["specialType"].as_i64() == Some(5),
-                                        ..convert::playlist(one)
-                                    })
+                                    .filter_map(|one| library_playlist(one, uid, cfg!(target_os = "watchos")))
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -7777,6 +7773,31 @@ fn downloads_changed(s: &mut State) {
     let current = s.downloads.iter().find(|download| download.id == s.current_id);
     s.current_downloading = current.is_some();
     s.current_download = current.map_or(0.0, |download| download.progress);
+}
+
+fn library_playlist(one: &Value, uid: i64, watch: bool) -> Option<Playlist> {
+    let owned = one["creator"]["userId"].as_i64().or_else(|| one["userId"].as_i64()) == Some(uid);
+    if watch && !owned { return None; }
+    let mut list = convert::playlist(one);
+    list.owned = owned;
+    list.liked = one["specialType"].as_i64() == Some(5);
+    if watch {
+        list.detail = one["trackCount"].as_i64().map(|n| format!("{n} 首")).unwrap_or_default();
+    }
+    Some(list)
+}
+
+#[test]
+fn watch_keeps_only_personal_lists() {
+    let mut list = json!({"userId": 42, "specialType": 5, "trackCount": 59});
+    let liked = library_playlist(&list, 42, true).unwrap();
+    assert!(liked.owned && liked.liked);
+    assert_eq!(liked.detail, "59 首");
+    list["creator"] = json!({"userId": 8});
+    assert!(library_playlist(&list, 42, true).is_none());
+    assert!(!library_playlist(&list, 42, false).unwrap().owned);
+    list["specialType"] = json!(0);
+    assert!(!library_playlist(&list, 8, true).unwrap().liked);
 }
 
 fn sort_playlists(s: &mut State) {

@@ -7,7 +7,7 @@
 use bern::prelude::*;
 use enji_protocol::enji::{
     self, DesktopLyricValue, Detail, Login, LowPowerMode, LyricAlign, LyricLine, LyricSize, Panel,
-    PlayMode, Quality, Source, TopRange,
+    PlayMode, Source, TopRange,
 };
 
 /// What a phone's own tab shows: its overview, or one of the lists it
@@ -51,6 +51,7 @@ pub struct MainDraft {
     /// presentation bindings must not be shared.
     pub bar_queue_open: bool,
     pub now_queue_open: bool,
+    pub watch_order_open: bool,
     /// The lyric size and alignment popover in the full-screen player.
     pub lyric_display_open: bool,
     /// The lyric line the lyrics stand at.
@@ -422,14 +423,6 @@ pub fn watch_mine_page(app: enji::Client) -> impl View {
                             Text(content: tr! { "zh-Hans" => "创建的歌单", "en" => "Your Playlists" }, style: caption, emphasis: secondary)
                         }
                         ForEach(items: app.created, key: id) |list| {
-                            watch_playlist_row(app: app, list: list)
-                        }
-                    }
-                    if app.has_collected {
-                        Column(padding_x: 4, padding_y: 2) {
-                            Text(content: tr! { "zh-Hans" => "收藏的歌单", "en" => "Saved Playlists" }, style: caption, emphasis: secondary)
-                        }
-                        ForEach(items: app.collected, key: id) |list| {
                             watch_playlist_row(app: app, list: list)
                         }
                     }
@@ -1010,7 +1003,7 @@ pub fn back_row(app: enji::Client) -> impl View {
     ui! {
         if window.watch {
             Row(padding_x: 2, padding_y: 2) {
-                Button(id: watch_back, label: tr! { "zh-Hans" => "返回", "en" => "Back" }, icon: "chevron.left", shape: capsule, height: 38) => app.back()
+                Button(id: watch_back, label: tr! { "zh-Hans" => "返回", "en" => "Back" }, icon: "chevron.left", shape: capsule, height: 44) => app.back()
                 Spacer
             }
         } else if window.tv {
@@ -1619,16 +1612,6 @@ pub fn user_page(app: enji::Client, user: enji::User, active: bool) -> impl View
                             }
                         }
                     }
-                    if app.user_has_subscribed_playlists {
-                        Column(padding_x: 4, padding_y: 4) {
-                            Text(content: tr! { "zh-Hans" => "收藏的歌单", "en" => "Saved Playlists" }, style: caption, bold: true)
-                        }
-                        Column(gap: 4) {
-                            ForEach(items: app.user_subscribed_playlists, key: id) |list| {
-                                watch_playlist_row(app: app, list: list)
-                            }
-                        }
-                    }
                     if app.user_has_top_songs {
                         user_top_songs_section(app: app)
                     }
@@ -1789,10 +1772,10 @@ pub fn playlist_page(app: enji::Client, list: enji::Playlist, active: bool) -> i
                 Column(gap: 6, variant: watch_page) {
                     back_row(app: app)
                     Row(gap: 10, padding_y: 4, align: center) {
-                        Image(source: list.cover, width: 64, height: 64, fit: cover, corner: 12)
+                        Image(source: list.cover, width: 48, height: 48, fit: cover, corner: 12)
                         Column(gap: 3, align: leading) {
-                            Text(content: list.name, style: headline, bold: true, lines: 2)
-                            Text(content: app.opened_meta, style: caption, emphasis: secondary, lines: 1)
+                            Text(content: list.name, font_size: 16, bold: true, lines: 2)
+                            Text(content: app.opened_meta, font_size: 12, emphasis: secondary, lines: 1)
                         }
                         Spacer
                     }
@@ -1958,20 +1941,18 @@ pub fn phone_playlist_actions(app: enji::Client, list: enji::Playlist) -> impl V
 }
 
 #[component]
-pub fn watch_playlist_actions(app: enji::Client) -> impl View {
+pub fn watch_playlist_actions(app: enji::Client, #[session] draft: MainDraft) -> impl View {
     ui! {
-        Column(gap: 8) {
-            Row(gap: 8, align: center) {
-                Button(id: play_all, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", prominence: prominent, shape: capsule, height: 44, width: fill, enabled: !app.opened_loading) => app.play(Source::Playlist, 0)
-                Button(id: shuffle_all, label: tr! { "zh-Hans" => "随机", "en" => "Shuffle" }, icon: "shuffle", shape: capsule, height: 44, width: fill, enabled: !app.opened_loading) => app.shuffle(Source::Playlist)
-            }
-            Row(gap: 8, align: center) {
-                watch_reverse_order_button(app: app)
-                if app.opened_has_current {
-                    watch_locate_current_button(app: app)
+        Row(gap: 8, align: center) {
+            IconButton(id: play_all, label: tr! { "zh-Hans" => "播放全部", "en" => "Play All" }, icon: "play.fill", prominence: prominent, font_size: 19, height: 46, enabled: !app.opened_loading) => app.play(Source::Playlist, 0)
+            IconButton(id: shuffle_all, label: tr! { "zh-Hans" => "随机", "en" => "Shuffle" }, icon: "shuffle", font_size: 19, height: 46, enabled: !app.opened_loading) => app.shuffle(Source::Playlist)
+            PopoverButton(id: watch_order_menu, presented: draft.watch_order_open, label: tr! { "zh-Hans" => "歌单选项", "en" => "Playlist Options" }, icon: "ellipsis", font_size: 19, height: 46) {
+                Column(gap: 8, padding_x: 8, padding_y: 8) {
+                    if app.opened_has_current { watch_locate_current_button(app: app) }
+                    Picker(id: playlist_order, label: tr! { "zh-Hans" => "排序", "en" => "Sort By" }, label_hidden: true, selected: app.order, style: menu) => app.set_order(app.order)
+                    watch_reverse_order_button(app: app)
                 }
             }
-            Picker(id: playlist_order, label: tr! { "zh-Hans" => "排序", "en" => "Sort By" }, label_hidden: true, selected: app.order, style: menu) => app.set_order(app.order)
         }
     }
 }
@@ -2019,13 +2000,29 @@ pub fn watch_reverse_order_button(app: enji::Client) -> impl View {
 #[component]
 pub fn watch_playlist_row(app: enji::Client, list: enji::Playlist) -> impl View {
     ui! {
-        if list.owned {
-            Button(id: open_own_list, label: list.name, variant: row, width: fill) {
-                Row(gap: 10, variant: watch_row, align: center) {
-                    Image(source: list.cover, width: 46, height: 46, fit: cover, corner: 10)
+        if list.owned && list.liked {
+            Button(id: open_likes, label: tr! { "zh-Hans" => "我喜欢的音乐", "en" => "Liked Songs" }, variant: watch_album, width: fill) {
+                Row(gap: 9, variant: watch_row, align: center) {
+                    Stack(variant: watch_favourite, width: 42, height: 42, align: center) {
+                        Label(title: tr! { "zh-Hans" => "喜欢", "en" => "Liked" }, icon: "heart.fill", display: icon, font_size: 21)
+                    }
                     Column(gap: 2, align: leading) {
-                        Text(content: list.name, style: headline, lines: 1)
-                        Text(content: list.detail, style: caption, emphasis: secondary, lines: 1)
+                        Text(content: tr! { "zh-Hans" => "我喜欢的音乐", "en" => "Liked Songs" }, font_size: 16, bold: true, lines: 1)
+                        Text(content: list.detail, font_size: 12, emphasis: secondary, lines: 1)
+                    }
+                    Spacer
+                }
+                ContextMenu {
+                    MenuItem(id: play_likes, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => app.play_playlist(list.id)
+                }
+            } => app.show_playlist(list)
+        } else if list.owned {
+            Button(id: open_own_list, label: list.name, variant: watch_album, width: fill) {
+                Row(gap: 9, variant: watch_row, align: center) {
+                    Image(source: list.cover, width: 42, height: 42, fit: cover, corner: 10)
+                    Column(gap: 2, align: leading) {
+                        Text(content: list.name, font_size: 15, bold: true, lines: 2)
+                        Text(content: list.detail, font_size: 12, emphasis: secondary, lines: 1)
                     }
                     Spacer
                 }
@@ -2036,12 +2033,12 @@ pub fn watch_playlist_row(app: enji::Client, list: enji::Playlist) -> impl View 
                 }
             } => app.show_playlist(list)
         } else {
-            Button(id: open_list, label: list.name, variant: row, width: fill) {
-                Row(gap: 10, variant: watch_row, align: center) {
-                    Image(source: list.cover, width: 46, height: 46, fit: cover, corner: 10)
+            Button(id: open_list, label: list.name, variant: watch_album, width: fill) {
+                Row(gap: 9, variant: watch_row, align: center) {
+                    Image(source: list.cover, width: 42, height: 42, fit: cover, corner: 10)
                     Column(gap: 2, align: leading) {
-                        Text(content: list.name, style: headline, lines: 1)
-                        Text(content: list.detail, style: caption, emphasis: secondary, lines: 1)
+                        Text(content: list.name, font_size: 15, bold: true, lines: 2)
+                        Text(content: list.detail, font_size: 12, emphasis: secondary, lines: 1)
                     }
                     Spacer
                 }
@@ -2348,7 +2345,7 @@ pub fn song_row_with_plugin_actions(
 #[component]
 pub fn song_line(app: enji::Client, song: enji::Song, full: bool, marked: bool) -> impl View {
     ui! {
-        Row(gap: if window.watch { 10 } else { 14 }, padding_x: if window.watch { 8 } else { 12 }, padding_y: if window.watch { 9 } else { 7 }, align: center) {
+        Row(gap: if window.watch { 10 } else { 14 }, padding_x: if window.watch { 8 } else { 12 }, padding_y: if window.watch { 6 } else { 7 }, align: center) {
             if full && !window.compact && !window.watch {
                 Column(width: 28, align: center) {
                     if song.id == app.current_id {
@@ -2366,9 +2363,9 @@ pub fn song_line(app: enji::Client, song: enji::Song, full: bool, marked: bool) 
             }
             Column(gap: if window.watch { 2 } else { 3 }, align: leading) {
                 if song.id == app.current_id {
-                    Text(content: song.name, lines: 1, color: accent, bold: true, font_family: app.track_font)
+                    Text(content: song.name, font_size: if window.watch { 15 } else { 16 }, lines: 1, color: accent, bold: true, font_family: app.track_font)
                 } else {
-                    Text(content: song.name, lines: 1, font_family: app.track_font)
+                    Text(content: song.name, font_size: if window.watch { 15 } else { 16 }, lines: 1, font_family: app.track_font)
                 }
                 Row(gap: 4, align: center) {
                     if song.downloaded {
@@ -2380,7 +2377,7 @@ pub fn song_line(app: enji::Client, song: enji::Song, full: bool, marked: bool) 
                             Label(title: tr! { "zh-Hans" => "本地", "en" => "On This Device" }, icon: "folder", display: icon, font_size: 11)
                         }
                     }
-                    Text(content: song.artists, style: caption, emphasis: secondary, lines: 1, font_family: app.track_font)
+                    Text(content: song.artists, font_size: if window.watch { 12 } else { 13 }, emphasis: secondary, lines: 1, font_family: app.track_font)
                 }
             }
             Spacer
@@ -3602,7 +3599,7 @@ pub fn watch_now_playing(
             if let Some(song) = app.current {
                 if draft.now_queue_open {
                     Column(gap: 2) {
-                        Button(id: close_watch_queue, label: tr! { "zh-Hans" => "返回播放", "en" => "Now Playing" }, icon: "chevron.left", height: 38, shape: capsule) => draft.now_queue_open.set(false)
+                        Button(id: close_watch_queue, label: tr! { "zh-Hans" => "返回播放", "en" => "Now Playing" }, icon: "chevron.left", height: 44, shape: capsule) => draft.now_queue_open.set(false)
                         ScrollView(restore_key: "watch_queue") { watch_queue_list(app: app) }
                     }
                 } else {
@@ -3844,7 +3841,7 @@ pub fn queue_song_row(app: enji::Client, song: enji::Song) -> impl View {
 #[component]
 pub fn queue_song_line(app: enji::Client, song: enji::Song) -> impl View {
     ui! {
-        Row(gap: if window.watch { 10 } else { 10 }, padding_x: 8, padding_y: if window.watch { 8 } else { 6 }, align: center) {
+        Row(gap: if window.watch { 10 } else { 10 }, padding_x: 8, padding_y: if window.watch { 6 } else { 6 }, align: center) {
             if window.watch {
                 Image(source: song.cover, width: 40, height: 40, fit: cover, corner: 8)
             } else {
@@ -3855,11 +3852,11 @@ pub fn queue_song_line(app: enji::Client, song: enji::Song) -> impl View {
             }
             Column(gap: if window.watch { 1 } else { 2 }, align: leading) {
                 if song.index == app.queue_at && window.watch {
-                    Text(content: song.name, lines: 1, bold: true, color: accent, font_family: app.track_font)
+                    Text(content: song.name, font_size: if window.watch { 15 } else { 16 }, lines: 1, bold: true, color: accent, font_family: app.track_font)
                 } else {
-                    Text(content: song.name, lines: 1, bold: song.index == app.queue_at, font_family: app.track_font)
+                    Text(content: song.name, font_size: if window.watch { 15 } else { 16 }, lines: 1, bold: song.index == app.queue_at, font_family: app.track_font)
                 }
-                Text(content: song.artists, style: caption, emphasis: secondary, lines: 1, font_family: app.track_font)
+                Text(content: song.artists, font_size: if window.watch { 12 } else { 13 }, emphasis: secondary, lines: 1, font_family: app.track_font)
             }
             Spacer
             if !window.watch {
@@ -4495,46 +4492,6 @@ pub fn watch_loudness_settings(app: enji::Client) -> impl View {
         Column(gap: 6, align: leading) {
             Switch(id: loudness_enabled, label: tr! { "zh-Hans" => "响度均衡", "en" => "Loudness Normalization" }, checked: app.loudness_enabled, style: switch) => app.set_loudness_enabled(app.loudness_enabled)
             Text(content: tr! { "zh-Hans" => "让歌单内不同歌曲音量更接近。", "en" => "Keep song volume consistent across playlists." }, style: caption, emphasis: secondary)
-        }
-    }
-}
-
-/// The sound quality as plain chips, for the phone's watch-settings page:
-/// the watch itself never edits it, the choice made here is pushed there.
-#[component]
-pub fn quality_chips(app: enji::Client) -> impl View {
-    ui! {
-        Column(gap: 8, align: leading) {
-            Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, style: subheadline, bold: true)
-            Column(gap: 5) {
-                if app.quality == Quality::Standard {
-                    Button(id: quality_standard_on, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Standard)
-                } else {
-                    Button(id: quality_standard, label: tr! { "zh-Hans" => "标准", "en" => "Standard" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Standard)
-                }
-                if app.quality == Quality::Higher {
-                    Button(id: quality_higher_on, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Higher)
-                } else {
-                    Button(id: quality_higher, label: tr! { "zh-Hans" => "较高", "en" => "Higher" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Higher)
-                }
-                if app.quality == Quality::Exhigh {
-                    Button(id: quality_exhigh_on, label: tr! { "zh-Hans" => "极高", "en" => "Very High" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Exhigh)
-                } else {
-                    Button(id: quality_exhigh, label: tr! { "zh-Hans" => "极高", "en" => "Very High" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Exhigh)
-                }
-            }
-            Column(gap: 5) {
-                if app.quality == Quality::Lossless {
-                    Button(id: quality_lossless_on, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Lossless)
-                } else {
-                    Button(id: quality_lossless, label: tr! { "zh-Hans" => "无损", "en" => "Lossless" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Lossless)
-                }
-                if app.quality == Quality::Hires {
-                    Button(id: quality_hires_on, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, icon: "checkmark", shape: capsule, height: 38, width: fill, prominence: prominent) => app.set_quality(Quality::Hires)
-                } else {
-                    Button(id: quality_hires, label: tr! { "zh-Hans" => "Hi-Res", "en" => "Hi-Res" }, shape: capsule, height: 38, width: fill) => app.set_quality(Quality::Hires)
-                }
-            }
         }
     }
 }
@@ -5764,13 +5721,17 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
                 Text(content: tr! { "zh-Hans" => "扫码登录后，播放、歌单和缓存都在手表上完成", "en" => "Sign in once; playing, playlists and the cache all live on the watch." }, style: caption, emphasis: secondary, lines: 2)
             }
-            quality_chips(app: app)
+            Row(gap: 8, align: center) {
+                Text(content: tr! { "zh-Hans" => "音质", "en" => "Quality" }, font_size: 15, bold: true)
+                Spacer
+                Picker(id: watch_quality, label: tr! { "zh-Hans" => "音质", "en" => "Quality" }, label_hidden: true, selected: app.quality, style: menu) => app.set_quality(app.quality)
+            }
             // The disk cache: capped at 10 GB, and clearable now. The cap
             // itself needs no picker on the watch.
             Column(gap: 4, align: leading) {
                 Text(content: tr! { "zh-Hans" => "缓存", "en" => "Cache" }, style: subheadline, bold: true)
-                Text(content: tr! { "zh-Hans" => "已用 {used} · 上限 {limit}", "en" => "{used} used · cap {limit}"; used: app.cache_usage, limit: app.cache_limit_text }, style: caption, emphasis: secondary, lines: 1)
-                Button(id: clear_cache, label: tr! { "zh-Hans" => "清理缓存", "en" => "Clear Cache" }, icon: "trash", shape: capsule, height: 40, width: fill) => app.clear_cache()
+                Text(content: tr! { "zh-Hans" => "已用 {used} · 上限 {limit}", "en" => "{used} used · cap {limit}"; used: app.cache_usage, limit: app.cache_limit_text }, font_size: 13, emphasis: secondary, lines: 2)
+                Button(id: clear_cache, label: tr! { "zh-Hans" => "清理缓存", "en" => "Clear Cache" }, icon: "trash", shape: capsule, height: 44, width: fill) => app.clear_cache()
             }
             Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: caption, emphasis: secondary)
         }
