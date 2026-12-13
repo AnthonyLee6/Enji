@@ -6040,6 +6040,9 @@ impl Worker {
         let by_word = self.shared.read(|s| s.word_lyrics);
         #[cfg(target_os = "watchos")]
         let cache_limit = self.shared.read(|s| s.cache_limit.clone());
+        // The play request consumes `quality`; the cache keeps its own copy.
+        #[cfg(target_os = "watchos")]
+        let cache_quality = quality.clone();
         tokio::spawn(async move {
             let id = param(song.id);
             // A complete copy of this song at this quality is already on the
@@ -6104,7 +6107,7 @@ impl Worker {
             // Complete songs land in the watch's cache as they download, so a
             // replay costs no network and no battery.
             #[cfg(target_os = "watchos")]
-            let mut sink = if whole { audio_cache::begin_stream_cache(song.id, &quality) } else { None };
+            let mut sink = if whole { audio_cache::begin_stream_cache(song.id, &cache_quality) } else { None };
             loop {
                 match response.chunk().await {
                     Ok(Some(chunk)) if !stream.cancelled() => {

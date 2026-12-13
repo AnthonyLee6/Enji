@@ -40,18 +40,28 @@ mod imp {
     fn to_nsdict(json: &str) -> Retained<NSDictionary<NSString, AnyObject>> {
         let key = payload_key();
         let value = NSString::from_str(json);
-        let value: Retained<AnyObject> = Retained::cast(value);
+        let value: Retained<AnyObject> = unsafe { Retained::cast(value) };
         unsafe { NSDictionary::from_slices(&[&*key], &[&*value]) }
     }
 
     fn from_nsdict(dict: &NSDictionary<NSString, AnyObject>) -> Option<String> {
         let value = dict.objectForKey(&payload_key())?;
-        let text = Retained::<NSString>::downcast(value).ok()?;
+        let text = value.downcast::<NSString>().ok()?;
+        Some(text.to_string())
+    }
+
+    /// Read the payload out of a dictionary that arrived as `AnyObject`
+    /// (a watch reply), without needing a downcast target for the
+    /// dictionary's generic parameters.
+    fn payload_of_any(any: &AnyObject) -> Option<String> {
+        let key = payload_key();
+        let value: Option<Retained<AnyObject>> = unsafe { msg_send![any, objectForKey: &*key] };
+        let text = value?.downcast::<NSString>().ok()?;
         Some(text.to_string())
     }
 
     /// Configuration the phone pushed, waiting for the worker to apply.
-    static PENDING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    pub(super) static PENDING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
     /// The delegate, kept alive for the session's lifetime.
     static DELEGATE: OnceLock<Retained<LinkDelegate>> = OnceLock::new();
     /// Where the next `sendMessage` reply goes.
@@ -156,8 +166,9 @@ mod imp {
     }
 
     /// The phone pushes its configuration as the application context; the
-    /// watch picks it up whenever it opens next.
-    #[cfg(target_os = "ios")]
+    /// watch picks it up whenever it opens next. The watch never calls
+    /// this, but it stays compiled everywhere the link exists.
+    #[allow(dead_code)]
     pub fn push_context(json: &str) -> Result<(), String> {
         activate();
         let dict = to_nsdict(json);
@@ -176,8 +187,8 @@ mod imp {
     }
 
     /// A message with a reply, for cache listing and cleaning: the watch
-    /// answers with what it did.
-    #[cfg(target_os = "ios")]
+    /// answers with what it did. As `push_context`, compiled everywhere.
+    #[allow(dead_code)]
     pub fn send_request(json: &str, wait: Duration) -> Result<String, String> {
         activate();
         let (tx, rx) = channel::<String>();
@@ -188,10 +199,7 @@ mod imp {
         let block = RcBlock::new(move |reply: NonNull<AnyObject>, _error: NonNull<NSError>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let any: &AnyObject = unsafe { reply.as_ref() };
-                let text = any
-                    .downcast_ref::<NSDictionary<NSString, AnyObject>>()
-                    .and_then(from_nsdict)
-                    .unwrap_or_else(|| String::from("{}"));
+                let text = payload_of_any(any).unwrap_or_else(|| String::from("{}"));
                 if let Some(sender) = REPLY.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = sender.send(text);
                 }
