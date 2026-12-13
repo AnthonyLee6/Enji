@@ -150,7 +150,10 @@ mod imp {
     /// The session class, or `None` where the framework is absent
     /// (never a panic: the app must open regardless).
     fn wc_class() -> Option<&'static Class> {
-        Class::get("WCSession")
+        use std::ffi::CString;
+        let name = CString::new("WCSession").ok()?;
+        #[allow(unused_unsafe)]
+        unsafe { Class::get(&name) }
     }
 
     fn session_of() -> Option<Retained<NSObject>> {
