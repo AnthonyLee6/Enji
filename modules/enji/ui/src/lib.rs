@@ -5813,16 +5813,15 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
         // No heading of our own: the page title already sits at the top,
         // and doubling it is what made the top look so empty.
         Form(gap: 8) {
-            // The phone is this page's editor: its Enji changes the
-            // account, the sound quality and the rest, and pushes them
-            // here. Only a status, a sign-in for when the phone is away,
-            // and the cache stay on the watch itself.
+            // The watch runs on its own now: the account, the sound quality
+            // and the cache live right here, and the phone only carries the
+            // app onto the watch.
             if app.login == Login::In {
                 Button(id: open_account, label: app.nickname, icon: "person.crop.circle", shape: capsule, height: 44, width: fill) => app.open_account()
                 quality_chips(app: app)
             } else {
                 Button(id: settings_sign_in, label: tr! { "zh-Hans" => "扫码登录", "en" => "Sign In" }, icon: "qrcode", prominence: prominent, shape: capsule, height: 46, width: fill) => app.sign_in()
-                Text(content: tr! { "zh-Hans" => "在手机 Enji 登录后可一键同步到这里", "en" => "Sign in on the iPhone to sync here in one tap" }, style: caption, emphasis: secondary, lines: 2)
+                Text(content: tr! { "zh-Hans" => "扫码登录后，播放、歌单和缓存都在手表上完成", "en" => "Sign in once; playing, playlists and the cache all live on the watch." }, style: caption, emphasis: secondary, lines: 2)
             }
             // The disk cache: capped at 10 GB, and clearable now. The cap
             // itself needs no picker on the watch.
