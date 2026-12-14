@@ -1,6 +1,6 @@
 //! The audio output of an Apple Watch. watchOS ships `AVFAudio` rather than
 //! `AudioToolbox`, so `AVAudioEngine` pulls samples through an
-//! `AVAudioSourceNode` from the same `rodio` mixer used elsewhere.
+//! `AVAudioSourceNode` from one buffered `rodio` sink.
 //!
 //! Route-change & interruption resilience (e.g. AirPods pulled away by iPhone):
 //! - Subscribes to `AVAudioSessionInterruptionNotification`,
@@ -9,11 +9,10 @@
 //!   `AVAudioSessionMediaServicesWereResetNotification`.
 //! - When AirPods disconnect (`OldDeviceUnavailable`) or an interruption begins,
 //!   flags an immediate pause request so the UI never pretends to play.
-//! - Keeps the `rodio` mixer on a dedicated decoder thread so rebuilding
-//!   `AVAudioEngine` / `AVAudioSourceNode` and re-activating `AVAudioSession` on
-//!   user Play resumes cleanly from the exact playback position.
+//! - Keeps queued PCM and the decoder when watchOS takes focus, so an
+//!   authorized resume can continue at the audible position.
 
-use crate::{watch_pcm::{Pcm, RATE}, watch_session::SessionEvents};
+use crate::{watch_pcm::{Pcm, RATE}, watch_session::{Event, SessionEvents}};
 use block2::RcBlock;
 use objc2::{
     AnyThread,
@@ -24,7 +23,9 @@ use objc2_avf_audio::{
     AVAudioEngine, AVAudioEngineConfigurationChangeNotification, AVAudioFormat, AVAudioFrameCount,
     AVAudioSession, AVAudioSessionActivationOptions, AVAudioSessionCategoryOptions,
     AVAudioSessionCategoryPlayback, AVAudioSessionInterruptionNotification,
+    AVAudioSessionInterruptionOptionKey, AVAudioSessionInterruptionOptions,
     AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey,
+    AVAudioSessionPortBluetoothA2DP, AVAudioSessionPortBluetoothLE, AVAudioSessionPortHeadphones,
     AVAudioSessionMediaServicesWereResetNotification, AVAudioSessionModeDefault,
     AVAudioSessionRouteChangeNotification, AVAudioSessionRouteChangeReason,
     AVAudioSessionRouteChangeReasonKey, AVAudioSessionRouteSharingPolicy, AVAudioSourceNode,
@@ -34,10 +35,7 @@ use objc2_foundation::{
     NSError, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSObjectProtocol,
     NSString,
 };
-use rodio::{
-    Sink,
-    dynamic_mixer::{DynamicMixerController, mixer},
-};
+use rodio::Sink;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{self, NonNull},
@@ -56,7 +54,7 @@ const LONG_FORM_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(6);
 pub struct Output {
     parked: Option<Instant>,
     session_active: bool,
-    controller: Arc<DynamicMixerController<f32>>,
+    headphones: Option<String>,
     mixer: Arc<Pcm>,
     muted: Arc<AtomicBool>,
     events: Arc<SessionEvents>,
@@ -86,6 +84,21 @@ fn notification_uint(note: &NSNotification, key: Option<&NSString>) -> Option<us
     let raw = info.objectForKey(key_any)?;
     let num = raw.downcast::<NSNumber>().ok()?;
     Some(num.unsignedIntegerValue())
+}
+
+// Only keep an in-memory route identifier. Never follow an automatic resume
+// to a speaker, the phone's call profile or a different Bluetooth device.
+fn current_headphones() -> Option<String> {
+    unsafe {
+        let outputs = AVAudioSession::sharedInstance().currentRoute().outputs();
+        if outputs.count() != 1 { return None; }
+        let port = outputs.firstObject()?;
+        let kind = port.portType();
+        if ![AVAudioSessionPortBluetoothA2DP, AVAudioSessionPortBluetoothLE, AVAudioSessionPortHeadphones]
+            .contains(&Some(&*kind)) { return None; }
+        let uid = port.UID().to_string();
+        (!uid.is_empty()).then_some(uid)
+    }
 }
 
 fn activate_session() -> bool {
@@ -246,10 +259,20 @@ fn register_observers(
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let note_ref = unsafe { note.as_ref() };
                 let kind = notification_uint(note_ref, unsafe { AVAudioSessionInterruptionTypeKey });
-                if kind == Some(AVAudioSessionInterruptionType::Began.0) {
-                    ev.interrupt();
-                    wake_cb();
-                }
+                let event = match kind.map(AVAudioSessionInterruptionType) {
+                    Some(AVAudioSessionInterruptionType::Began) => {
+                        crate::watch_health::HEALTH.interrupted();
+                        Event::Began
+                    }
+                    Some(AVAudioSessionInterruptionType::Ended) => {
+                        let options = notification_uint(note_ref, unsafe { AVAudioSessionInterruptionOptionKey });
+                        Event::Ended { should_resume: options.is_some_and(|bits|
+                            AVAudioSessionInterruptionOptions(bits).contains(AVAudioSessionInterruptionOptions::ShouldResume)) }
+                    }
+                    _ => return,
+                };
+                ev.push(event);
+                wake_cb();
             }));
         });
         let tok = unsafe {
@@ -273,8 +296,10 @@ fn register_observers(
                         AVAudioSessionRouteChangeReason::OldDeviceUnavailable
                         | AVAudioSessionRouteChangeReason::NoSuitableRouteForCategory,
                     ) => {
-                        ev.interrupt();
+                        ev.push(Event::Detached);
                     }
+                    Some(AVAudioSessionRouteChangeReason::NewDeviceAvailable
+                        | AVAudioSessionRouteChangeReason::RouteConfigurationChange) => ev.push(Event::RouteChanged),
                     // The system can report our own category change or the
                     // arrival of a different device while the engine is fine.
                     // Hardware format changes have a dedicated notification.
@@ -314,7 +339,7 @@ fn register_observers(
         let wake_cb = Arc::clone(&wake);
         let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                ev.interrupt();
+                ev.push(Event::Reset);
                 wake_cb();
             }));
         });
@@ -329,8 +354,7 @@ fn register_observers(
 
 impl Output {
     pub fn open_watch(wake: impl Fn() + Send + Sync + 'static) -> Result<Output, String> {
-        let (controller, source) = mixer::<f32>(CHANNELS, RATE);
-        let mixer = Pcm::new(source)?;
+        let mixer = Pcm::new(std::iter::empty())?;
         let muted = Arc::new(AtomicBool::new(false));
         let events = Arc::new(SessionEvents::default());
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
@@ -345,7 +369,7 @@ impl Output {
         Ok(Output {
             parked: None,
             session_active: false,
-            controller,
+            headphones: None,
             mixer,
             muted,
             events,
@@ -357,13 +381,11 @@ impl Output {
 
     /// A sink playing through this output.
     pub fn sink(&mut self, _rate: u32) -> Result<Sink, String> {
-        let (sink, queue) = Sink::new_idle();
-        self.controller.add(queue);
-        Ok(sink)
+        Ok(self.mixer.sink())
     }
 
     /// Tear down the old `AVAudioEngine` and spin up a fresh one attached to the
-    /// exact same `rodio` mixer, preserving the playing song and its position.
+    /// same PCM queue, preserving the playing song and its position.
     fn rebuild_engine(&mut self) -> Result<(), String> {
         self.mixer.run(false);
         unsafe {
@@ -383,12 +405,31 @@ impl Output {
 
     /// Called for play/resume, or after a stopped engine requests recovery.
     pub fn wake(&mut self) -> bool {
+        self.start_output(false)
+    }
+
+    pub fn resume_headphones(&mut self) -> bool {
+        // Activation can select a different output. Keep queued PCM private
+        // until the running engine is confirmed on the original route.
+        self.mute(true);
+        let ready = self.start_output(true) && self.same_headphones() && !self.events.pause_pending();
+        if !ready { self.hold(); }
+        self.mute(false);
+        ready
+    }
+
+    pub fn same_headphones(&self) -> bool {
+        self.headphones.is_some() && self.headphones == current_headphones()
+    }
+
+    fn start_output(&mut self, automatic: bool) -> bool {
         if self.events.pause_pending() {
             return false;
         }
-        let parked = self.parked.take().is_some();
+        if automatic && !self.same_headphones() { return false; }
+        self.parked = None;
         if !self.is_broken() {
-            if parked { self.mixer.run(true); }
+            self.mixer.run(true);
             return true;
         }
         if !self.events.activate(activate_session, || std::thread::sleep(Duration::from_millis(350))) {
@@ -396,6 +437,12 @@ impl Output {
             return false;
         }
         self.session_active = true;
+        let route = current_headphones();
+        if automatic && (route.is_none() || self.headphones != route) {
+            self.suspend_session();
+            return false;
+        }
+        self.headphones = route;
         let rebuild = self.events.take_rebuild();
         let started = !rebuild && unsafe {
             self.engine.prepare();
@@ -407,7 +454,7 @@ impl Output {
             return false;
         }
         if self.events.pause_pending() || !self.is_engine_running() {
-            self.rest();
+            self.hold();
             return false;
         }
         self.mixer.run(true);
@@ -441,10 +488,15 @@ impl Output {
         self.pause_engine();
     }
 
-    /// Only for a real pause or output loss. Immediate transitions keep the session.
-    pub fn suspend_session(&mut self) {
+    /// A headset pause may be followed by a matching Play. Do not deactivate
+    /// the session and lose the system controls, or discard the unplayed tail.
+    pub fn hold(&mut self) {
         self.mixer.run(false);
         self.pause_engine();
+    }
+
+    pub fn suspend_session(&mut self) {
+        self.hold();
         if !std::mem::take(&mut self.session_active) { return; }
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             let _ = AVAudioSession::sharedInstance().setActive_error(false);
@@ -465,9 +517,18 @@ impl Output {
         self.muted.store(on, Ordering::Release);
     }
 
-    /// Consume any pending OS-initiated pause request (e.g. AirPods stolen by iPhone).
-    pub fn take_pause_request(&self) -> bool {
-        self.events.take_pause()
+    pub fn session_events(&mut self, playing: bool) -> Vec<Event> {
+        let events = self.events.take();
+        if events.iter().any(Event::pauses) {
+            // watchOS already deactivated the session on interruption. Asking
+            // to deactivate it again can forfeit the later resume notification.
+            if events.iter().any(|e| matches!(e, Event::Began | Event::Reset)) {
+                self.session_active = false;
+            }
+        } else if playing && events.contains(&Event::RouteChanged) {
+            self.headphones = current_headphones();
+        }
+        events
     }
 
     pub fn buffered(&self, ended: bool) -> Duration {

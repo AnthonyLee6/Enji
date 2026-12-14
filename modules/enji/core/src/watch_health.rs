@@ -21,6 +21,10 @@ pub(crate) struct Health {
     engine_stops: AtomicU32,
     transition_until: AtomicU64,
     transition_gaps: AtomicU32,
+    interruptions: AtomicU32,
+    resumes: AtomicU32,
+    remote_plays: AtomicU32,
+    remote_pauses: AtomicU32,
 }
 
 impl Health {
@@ -32,6 +36,10 @@ impl Health {
             engine_stops: AtomicU32::new(0),
             transition_until: AtomicU64::new(0),
             transition_gaps: AtomicU32::new(0),
+            interruptions: AtomicU32::new(0),
+            resumes: AtomicU32::new(0),
+            remote_plays: AtomicU32::new(0),
+            remote_pauses: AtomicU32::new(0),
         }
     }
 
@@ -70,13 +78,34 @@ impl Health {
         self.engine_stops.fetch_add(1, Relaxed);
     }
 
+    pub fn interrupted(&self) {
+        self.interruptions.fetch_add(1, Relaxed);
+    }
+
+    pub fn resumed(&self) {
+        self.resumes.fetch_add(1, Relaxed);
+    }
+
+    pub fn remote(&self, play: bool) {
+        let counter = if play {
+            &self.remote_plays
+        } else {
+            &self.remote_pauses
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+
     pub fn summary(&self) -> String {
         format!(
-            "本次运行 · 累计次数\n等待数据时缺音  {}\n其他缓冲耗尽  {}\n其中切换后 3 秒内  {}\n音频引擎意外停止  {}",
+            "本次运行 · 累计次数\n等待数据时缺音  {}\n其他缓冲耗尽  {}\n其中切换后 3 秒内  {}\n音频引擎意外停止  {}\n系统中断 {} · 自动续播 {}\n遥控暂停 {} · 播放 {}",
             self.starved_input.load(Relaxed),
             self.starved_other.load(Relaxed),
             self.transition_gaps.load(Relaxed),
             self.engine_stops.load(Relaxed),
+            self.interruptions.load(Relaxed),
+            self.resumes.load(Relaxed),
+            self.remote_pauses.load(Relaxed),
+            self.remote_plays.load(Relaxed),
         )
     }
 }
@@ -114,5 +143,11 @@ mod tests {
         assert_eq!(health.engine_stops.load(Relaxed), 1);
         assert_eq!(health.transition_gaps.load(Relaxed), 1);
         assert!(health.summary().contains("3 秒内  1"));
+        health.interrupted();
+        health.resumed();
+        health.remote(false);
+        health.remote(true);
+        assert!(health.summary().contains("系统中断 1 · 自动续播 1"));
+        assert!(health.summary().contains("遥控暂停 1 · 播放 1"));
     }
 }

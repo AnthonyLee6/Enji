@@ -65,6 +65,8 @@ pub enum Job {
     AudioChanged,
     #[cfg(target_os = "watchos")]
     WatchRemote(bern::now_playing::Command),
+    #[cfg(target_os = "watchos")]
+    WatchHoldExpired { token: u64, since: Instant },
     #[cfg(any(target_os = "watchos", test))]
     WatchRate { token: u64, bytes_per_sec: u64 },
     AutoQuality,
@@ -1753,6 +1755,7 @@ pub async fn run(
     }
     #[cfg(target_os = "watchos")]
     {
+        crate::watch_media::listen(worker.jobs.clone());
         worker.open_left();
     }
     if cookie.is_some() && worker.shared.read(|s| s.netease) {
@@ -1761,7 +1764,7 @@ pub async fn run(
         worker.set_mode(PlayMode::RepeatAll);
     }
     worker.refresh();
-    let mut tick = tokio::time::interval(Duration::from_millis(if cfg!(target_os = "watchos") { 400 } else { 200 }));
+    let mut tick = tokio::time::interval(Duration::from_millis(if cfg!(target_os = "watchos") { 1000 } else { 200 }));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Plugins hear the music's loudness and answer more often than that:
     // often enough for a pulse to land on the beat.
@@ -1817,7 +1820,24 @@ impl Worker {
             #[cfg(target_os = "watchos")]
             Job::AudioChanged => self.tick(),
             #[cfg(target_os = "watchos")]
-            Job::WatchRemote(command) => self.media_command(command),
+            Job::WatchHoldExpired { token, since } => {
+                if token == self.token && self.paused && self.watch.held_since == Some(since)
+                    && self.stream.as_ref().is_some_and(|s| !s.is_complete())
+                {
+                    self.stop_loading();
+                }
+            }
+            #[cfg(target_os = "watchos")]
+            Job::WatchRemote(command) => {
+                use bern::now_playing::Command;
+                match command {
+                    Command::Play => crate::watch_health::HEALTH.remote(true),
+                    Command::Pause => crate::watch_health::HEALTH.remote(false),
+                    Command::Toggle => crate::watch_health::HEALTH.remote(self.paused),
+                    _ => {}
+                }
+                self.media_command(command);
+            }
             #[cfg(any(target_os = "watchos", test))]
             Job::WatchRate { token, bytes_per_sec } => {
                 if token == self.token { self.watch.link.observe(bytes_per_sec); }
@@ -4065,20 +4085,20 @@ impl Worker {
                 (song, s.playing, liked)
             })
         });
-        let Some((song, playing, liked)) = current else {
-            return bern::now_playing::update(None);
-        };
-        let artwork = self.now_artwork.as_ref().filter(|(token, _)| *token == self.token).map(|(_, bytes)| bytes.clone());
-        bern::now_playing::update(Some(&bern::now_playing::NowPlaying {
+        let now = current.map(|(song, playing, liked)| bern::now_playing::NowPlaying {
             title: song.name,
             artist: song.artists,
             album: song.album,
-            artwork,
+            artwork: self.now_artwork.as_ref().filter(|(token, _)| *token == self.token).map(|(_, bytes)| bytes.clone()),
             duration: song.seconds,
             position: position.unwrap_or(self.position),
             playing,
             liked,
-        }));
+        });
+        #[cfg(target_os = "watchos")]
+        crate::watch_media::update(now);
+        #[cfg(not(target_os = "watchos"))]
+        bern::now_playing::update(now.as_ref());
     }
 
     /// The sung line and the next (or its translation) floating over the
@@ -6200,7 +6220,11 @@ impl Worker {
 
     fn reset_source(&mut self) {
         #[cfg(target_os = "watchos")]
-        self.watch.cancel_active();
+        {
+            self.watch.held_since = None;
+            self.watch.recovery.cancel();
+            self.watch.cancel_active();
+        }
         self.seeking = None;
         self.output_pending = None;
         self.start_at = None;
@@ -7217,6 +7241,11 @@ impl Worker {
     }
 
     fn toggle(&mut self) {
+        #[cfg(target_os = "watchos")]
+        {
+            self.watch.held_since = None;
+            self.watch.recovery.cancel();
+        }
         let (has_song, buffering) = self.shared.read(|s| (s.current.is_some(), s.buffering));
         if !has_song { return; }
         if buffering {
@@ -7320,6 +7349,23 @@ impl Worker {
 
     fn media_command(&mut self, command: bern::now_playing::Command) {
         use bern::now_playing::Command;
+        #[cfg(target_os = "watchos")]
+        {
+            // A remote Pause is also an explicit veto during a system pause.
+            // A single-ear removal commonly leaves the output route unchanged.
+            if command == Command::Pause || (command == Command::Toggle && !self.paused) {
+                self.watch.recovery.cancel();
+                if self.paused { return; }
+                if self.stream.is_some() && !self.shared.read(|s| s.buffering) {
+                    self.audio.hold();
+                    self.hold_current(self.audio.position());
+                    return;
+                }
+            }
+            if matches!(command, Command::Play | Command::Toggle) && self.watch.recovery.waiting_for_end() {
+                return;
+            }
+        }
         match command {
             Command::Play if self.paused => self.toggle(),
             Command::Pause if !self.paused => self.toggle(),
@@ -7343,6 +7389,7 @@ impl Worker {
         self.poll_desktop_settings();
 
         // Media keys, headphones, Control Center and the like.
+        #[cfg(not(target_os = "watchos"))]
         for command in bern::now_playing::take_commands() { self.media_command(command); }
         #[cfg(not(target_os = "watchos"))]
         for (overlay, button) in bern::overlay::take_presses() {
@@ -7378,7 +7425,7 @@ impl Worker {
             && self.normalization.acknowledged(status.effective_gain_db, status.bit_perfect_bypass)
         { self.tell_loudness(); }
         #[cfg(target_os = "watchos")]
-        if self.watch_output_lost(&status) || self.watch_interrupted(&status) { return; }
+        if self.watch_session_changed(&status) || self.watch_interrupted(&status) { return; }
         if let Some(message) = status.error && status.error_token.is_none_or(|token| token == self.token) {
             self.shared.fail(message);
         }

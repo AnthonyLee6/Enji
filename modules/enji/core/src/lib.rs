@@ -33,6 +33,8 @@ mod usb_audio;
 mod watch_link;
 #[cfg(target_os = "watchos")]
 mod watch_audio;
+#[cfg(target_os = "watchos")]
+mod watch_media;
 #[cfg(any(target_os = "watchos", test))]
 mod watch_health;
 #[cfg(any(target_os = "watchos", test))]
@@ -129,12 +131,6 @@ impl enji::Engine for EnjiEngine {
 
     fn wake(&mut self) {
         self.start();
-        // Bern wakes us for headset and Control Center commands even while
-        // the watch worker is asleep. No periodic polling is needed at rest.
-        #[cfg(target_os = "watchos")]
-        for command in bern::now_playing::take_commands() {
-            let _ = self.submit(Job::WatchRemote(command));
-        }
         #[cfg(target_os = "android")]
         if let Some(asked_at) = self.pending_auto_scan {
             if bern::platform::all_files_allowed() {

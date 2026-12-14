@@ -1,6 +1,7 @@
 //! A single decoder supplies preallocated stereo frames to AVAudioSourceNode.
 //! Neither network reads, codec work, wakeups nor producer locks run in render.
 use crate::watch_health::HEALTH;
+use rodio::{Sink, Source, source::UniformSourceIterator};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -10,13 +11,23 @@ use std::{
 pub(crate) const RATE: u32 = 48_000;
 type Stereo = [f32; 2];
 const BLOCK: usize = RATE as usize / 50; // 20 ms
-const STEADY: usize = 24 * BLOCK; // 480 ms at steady state
-const CAPACITY: usize = 45 * BLOCK; // temporary headroom on watch scene changes
+const STEADY: usize = 45 * BLOCK; // 900 ms, including room for a delayed scene notification
+const CAPACITY: usize = 72 * BLOCK; // 1.44 s during a transition, 540 KiB total
 const PREROLL: usize = 3 * BLOCK; // no extra startup latency
-const REFILL_AFTER: Duration = Duration::from_millis(160);
+const REFILL_AFTER: Duration = Duration::from_millis(300);
+
+type Input = Box<dyn Iterator<Item = f32> + Send>;
+
+/// Convert once, before the sink. A rodio queue starts with an empty mono
+/// source and reports artificial 512-sample spans. Converting the queue
+/// would repeatedly restart interpolation, even in the middle of a song.
+pub fn stereo(source: impl Source<Item = f32> + Send + 'static) -> impl Source<Item = f32> + Send {
+    UniformSourceIterator::<_, f32>::new(source, 2, RATE)
+}
 
 struct State {
     writer: Producer<Stereo>,
+    next_input: Option<Input>,
     running: bool,
     seeking: bool,
     closed: bool,
@@ -69,6 +80,7 @@ impl Default for Pcm {
             }),
             state: Mutex::new(State {
                 writer,
+                next_input: None,
                 running: false,
                 seeking: false,
                 closed: false,
@@ -81,9 +93,7 @@ impl Default for Pcm {
 }
 
 impl Pcm {
-    pub fn new(
-        mut source: impl Iterator<Item = f32> + Send + 'static,
-    ) -> Result<Arc<Self>, String> {
+    pub fn new(source: impl Iterator<Item = f32> + Send + 'static) -> Result<Arc<Self>, String> {
         let pcm = Arc::new(Self::default());
         let worker = Arc::clone(&pcm);
         std::thread::Builder::new()
@@ -98,11 +108,20 @@ impl Pcm {
                         0,
                     );
                 }
+                let mut source: Input = Box::new(source);
                 let mut block = [[0.0; 2]; BLOCK];
                 let mut state = worker.lock();
                 loop {
                     if state.closed {
                         return;
+                    }
+                    if let Some(next) = state.next_input.take() {
+                        // Dropping the old decoder may close a file. Keep it
+                        // outside both locks, just like the actual decode.
+                        drop(state);
+                        source = next;
+                        state = worker.lock();
+                        continue;
                     }
                     if !state.seeking && !state.running {
                         state = worker
@@ -157,6 +176,17 @@ impl Pcm {
         self.changed.notify_one();
     }
 
+    /// The watch plays one track at a time. Swap queues between blocks,
+    /// avoiding a dynamic mix and source-list drain on every sample.
+    pub fn sink(&self) -> Sink {
+        let (sink, queue) = Sink::new_idle();
+        self.reset(|s| {
+            s.running = false;
+            s.next_input = Some(Box::new(queue));
+        });
+        sink
+    }
+
     pub fn run(&self, on: bool) {
         self.lock().running = on;
         self.changed.notify_one();
@@ -177,7 +207,10 @@ impl Pcm {
     }
 
     pub fn stop(&self) {
-        self.reset(|s| s.running = false);
+        self.reset(|s| {
+            s.running = false;
+            s.next_input = Some(Box::new(std::iter::empty()));
+        });
     }
     pub fn seek(&self, on: bool) {
         self.reset(|s| s.seeking = on);
@@ -378,17 +411,75 @@ mod tests {
     }
 
     #[test]
+    fn watch_steady_reserve_survives_a_late_transition_without_losing_frames() {
+        let pcm = Pcm::default();
+        let frames = (0..STEADY)
+            .map(|n| [n as f32, -(n as f32)])
+            .collect::<Vec<_>>();
+        pcm.lock().publish(&frames);
+        // A transition catches the decoder at the end of its normal sleep.
+        let sleep = (REFILL_AFTER.as_secs_f64() * RATE as f64) as usize;
+        assert_eq!(take(&pcm, sleep).unwrap(), &frames[..sleep]);
+        let stall = RATE as usize * 525 / 1000;
+        let _producer = pcm.lock();
+        assert_eq!(take(&pcm, stall).unwrap(), &frames[sleep..sleep + stall]);
+    }
+
+    #[test]
+    fn watch_single_sink_resamples_continuously_and_drops_old_track_on_switch() {
+        use rodio::buffer::SamplesBuffer;
+        let pcm = Pcm::new(std::iter::empty()).unwrap();
+        let wait_for = |frames| {
+            let start = std::time::Instant::now();
+            while pcm.lock().queued(false) < frames {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let first = pcm.sink();
+        let samples = (0..88200)
+            .flat_map(|i| {
+                let x = (i + 1) as f32 / 100000.0;
+                [x, -x]
+            })
+            .collect::<Vec<_>>();
+        first.append(stereo(SamplesBuffer::new(2, 44100, samples)));
+        pcm.run(true);
+        wait_for(STEADY);
+        let mut heard = take(&pcm, BLOCK * 3).unwrap();
+        pcm.run(false);
+        first.pause();
+        first.play();
+        pcm.run(true);
+        heard.extend(take(&pcm, STEADY - BLOCK * 3).unwrap());
+        for (i, [left, right]) in heard.into_iter().enumerate() {
+            let expected = (i as f32 * 44100.0 / RATE as f32 + 1.0) / 100000.0;
+            assert!(
+                (left - expected).abs() < 0.000001,
+                "frame {i}: {left} vs {expected}"
+            );
+            assert_eq!(left, -right);
+        }
+        pcm.stop();
+        drop(first);
+        let second = pcm.sink();
+        second.append(stereo(SamplesBuffer::new(1, RATE, vec![0.25f32; STEADY])));
+        pcm.run(true);
+        wait_for(PREROLL);
+        assert_eq!(take(&pcm, PREROLL).unwrap(), vec![[0.25; 2]; PREROLL]);
+        pcm.close();
+    }
+
+    #[test]
     fn paused_rodio_seek_needs_no_render_callback() {
-        let (controller, source) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
-        let (sink, queue) = rodio::Sink::new_idle();
-        controller.add(queue);
+        let pcm = Pcm::new(std::iter::empty()).unwrap();
+        let sink = pcm.sink();
         sink.pause();
-        sink.append(rodio::buffer::SamplesBuffer::new(
+        sink.append(stereo(rodio::buffer::SamplesBuffer::new(
             2,
             48000,
             vec![0.5f32; 192000],
-        ));
-        let pcm = Pcm::new(source).unwrap();
+        )));
         let (done, wait) = mpsc::channel();
         pcm.seek(true);
         std::thread::spawn(move || {

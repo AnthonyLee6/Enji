@@ -50,6 +50,8 @@ impl Drop for Pending {
 #[derive(Default)]
 pub(super) struct Playback {
     pub(super) link: Link,
+    pub(super) recovery: crate::watch_session::Recovery,
+    pub(super) held_since: Option<Instant>,
     active: Option<JoinHandle<()>>,
     next: Option<Pending>,
     attempted: bool,
@@ -101,22 +103,85 @@ impl Worker {
         })
     }
 
-    pub(super) fn watch_output_lost(&mut self, status: &crate::audio::Status) -> bool {
-        let detached = status.route_lost_while_loading && self.shared.read(|s| s.buffering);
-        if !detached && status.external_pause != Some(self.token) {
-            return false;
+    #[cfg(target_os = "watchos")]
+    pub(super) fn hold_current(&mut self, position: f64) {
+        self.watch.cancel_next();
+        let since = Instant::now();
+        self.watch.held_since = Some(since);
+        // Keep a short interruption from restarting a transfer. A prolonged
+        // pause on a slow link must not keep the radio busy indefinitely.
+        if self.stream.as_ref().is_some_and(|s| !s.is_complete()) {
+            let jobs = self.jobs.clone();
+            let token = self.token;
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(30)).await;
+                let _ = jobs.send(Job::WatchHoldExpired { token, since });
+            });
         }
+        self.paused = true;
+        self.output_pending = None;
+        self.position = position;
+        self.resume.place(self.at, position);
+        self.shared.update(|s| {
+            s.buffering = false;
+            s.playing = false;
+        });
+        self.show_now_playing(Some(position));
+        self.tell_playback();
+    }
+
+    #[cfg(target_os = "watchos")]
+    pub(super) fn watch_session_changed(&mut self, status: &crate::audio::Status) -> bool {
+        let detached = status.route_lost_while_loading && self.shared.read(|s| s.buffering);
         if self.left_at.is_some() || self.queue.is_empty() {
             return false;
         }
-        if status.token == Some(self.token) && self.start_at.is_none() {
-            self.position = status.position;
+        let lost = status.external_pause == Some(self.token);
+        if detached || (lost && (!status.active || status.error_token == Some(self.token))) {
+            self.stop_loading();
+            if let Some(message) = &status.error {
+                self.shared.fail(message.clone());
+            }
+            return true;
         }
-        self.stop_loading();
-        if let Some(message) = &status.error {
-            self.shared.fail(message.clone());
+        if status.token != Some(self.token) || (!lost && status.session_events.is_empty()) {
+            return false;
         }
-        true
+        let was_playing = !self.paused && self.shared.read(|s| s.playing);
+        if lost && !self.paused {
+            // The audio thread has already paused. Leave the decoder, live
+            // cache file, track token and queue intact across a short interruption.
+            self.hold_current(status.position);
+        }
+        if self.watch.recovery.observe(
+            self.token,
+            was_playing,
+            &status.session_events,
+            status.same_headphones,
+            Instant::now(),
+        ) && self.paused
+            && status.active
+            && self.stream.is_some()
+        {
+            self.watch.held_since = None;
+            self.paused = false;
+            self.output_pending = Some((self.token, Instant::now()));
+            self.shared.update(|s| s.buffering = true);
+            self.audio.resume_headphones(self.token);
+            return true;
+        }
+        // If resumption wasn't appropriate, restore the paused system card
+        // after the other app gives up focus. Do not activate audio for this.
+        if !lost
+            && self.paused
+            && status
+                .session_events
+                .iter()
+                .any(|event| matches!(event, crate::watch_session::Event::Ended { .. }))
+        {
+            self.show_now_playing(None);
+        }
+        lost
     }
 
     pub(super) fn stop_loading(&mut self) {
