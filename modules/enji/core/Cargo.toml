@@ -67,6 +67,7 @@ libc = "0.2"
 # Apple Watch has no AudioToolbox; AVAudioEngine pulls samples from rodio's mixer.
 # watchOS blocks BSD sockets on physical hardware (TN3135); route HTTP via NSURLSession.
 [target.'cfg(target_os = "watchos")'.dependencies]
+rtrb = "0.4.1"
 block2 = "0.6"
 bytes = "1"
 objc2 = "0.6"
@@ -102,5 +103,6 @@ objc2-avf-audio = { version = "0.3", default-features = false, features = [
 objc2-core-audio-types = "0.3"
 
 [dev-dependencies]
+rtrb = "0.4.1"
 # The tests run scripts, with no app to host them.
 bern-script = { workspace = true, features = ["boa"] }

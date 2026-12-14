@@ -246,6 +246,12 @@ pub struct StreamSink {
 }
 
 impl StreamSink {
+    /// Independent read cursor. The open handle survives the final atomic rename.
+    #[cfg(any(target_os = "watchos", test))]
+    pub fn reader(&self) -> Option<fs::File> {
+        fs::File::open(&self.tmp).ok()
+    }
+
     pub fn written(&self) -> u64 {
         self.written
     }

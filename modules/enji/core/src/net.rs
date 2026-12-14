@@ -10,6 +10,8 @@ mod playlist;
 mod plugin_api;
 mod up_next;
 #[cfg(any(target_os = "watchos", test))]
+mod watch_quality;
+#[cfg(any(target_os = "watchos", test))]
 #[cfg_attr(test, allow(dead_code))]
 mod watch_stream;
 
@@ -61,6 +63,13 @@ pub(crate) const CACHED_LIST: i64 = -1;
 pub enum Job {
     #[cfg(target_os = "watchos")]
     AudioChanged,
+    #[cfg(target_os = "watchos")]
+    WatchRemote(bern::now_playing::Command),
+    #[cfg(any(target_os = "watchos", test))]
+    WatchRate { token: u64, bytes_per_sec: u64 },
+    AutoQuality,
+    PlaybackHealth,
+    WatchClock(bool),
     #[cfg(any(target_os = "watchos", test))]
     WatchFallback { token: u64, previous: i64, ids: HashSet<i64> },
     #[cfg(target_os = "watchos")]
@@ -551,13 +560,16 @@ fn state_from_settings(saved: &Value) -> State {
         together_alone: false,
         together_link: String::new(),
         quality: match pick("quality").as_str() {
-            "Standard" => Quality::Standard,
-            "Higher" => Quality::Higher,
+            "Standard" if !cfg!(target_os = "watchos") => Quality::Standard,
+            "Higher" if !cfg!(target_os = "watchos") => Quality::Higher,
             "Lossless" => Quality::Lossless,
             "Hires" => Quality::Hires,
-            "" if cfg!(target_os = "watchos") => Quality::Higher,
             _ => Quality::Exhigh,
         },
+        watch_auto_quality: saved["watch_auto_quality"].as_bool().unwrap_or_else(|| {
+            cfg!(target_os = "watchos") && matches!(pick("quality").as_str(), "" | "Standard" | "Higher")
+        }),
+        playback_health: String::new(),
         cache_limit: if cfg!(target_os = "watchos") {
             CacheLimit::Gb10
         } else {
@@ -861,6 +873,7 @@ fn settings_value(state: &State) -> Value {
     set("loudness_provider", json!(state.loudness_provider));
     set("mode", json!(format!("{:?}", state.mode)));
     set("quality", json!(format!("{:?}", state.quality)));
+    set("watch_auto_quality", json!(state.watch_auto_quality));
     set("cache_limit", json!(audio_cache::limit_key(&state.cache_limit)));
     set("show_translation", json!(state.show_translation));
     set("show_furigana", json!(state.show_furigana));
@@ -997,7 +1010,7 @@ struct TrackAddress {
     format: String,
     key: Option<String>,
     #[cfg(any(target_os = "watchos", test))]
-    cacheable: bool,
+    cache_quality: Option<Quality>,
 }
 
 async fn resolve_track(client: &ApiClient, song: &Song, quality: &Quality) -> Result<TrackAddress, String> {
@@ -1012,7 +1025,14 @@ async fn resolve_track(client: &ApiClient, song: &Song, quality: &Quality) -> Re
         format: streamed(data),
         key: loudness::online_key(song.id, data),
         #[cfg(any(target_os = "watchos", test))]
-        cacheable: data["level"].as_str().is_none_or(|value| value == level),
+        cache_quality: match data["level"].as_str() {
+            None => Some(quality.clone()),
+            Some(value) if value == level => Some(quality.clone()),
+            Some("exhigh") => Some(Quality::Exhigh),
+            Some("lossless") => Some(Quality::Lossless),
+            Some("hires") => Some(Quality::Hires),
+            _ => None,
+        },
     })
 }
 
@@ -1132,6 +1152,8 @@ impl Drop for DoneGuard {
 struct Worker {
     #[cfg(any(target_os = "watchos", test))]
     watch: watch_stream::Playback,
+    #[cfg(any(target_os = "watchos", test))]
+    watch_clock: bool,
     http: crate::http::Client,
     jobs: mpsc::UnboundedSender<Job>,
     shared: Shared,
@@ -1595,6 +1617,8 @@ pub async fn run(
     let mut worker = Worker {
         #[cfg(any(target_os = "watchos", test))]
         watch: watch_stream::Playback::default(),
+        #[cfg(any(target_os = "watchos", test))]
+        watch_clock: false,
         http: crate::http::Client::builder()
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)")
             .build()
@@ -1749,7 +1773,9 @@ pub async fn run(
                 Some(job) => worker.handle(job),
                 None => break,
             },
-            _ = tick.tick() => worker.tick(),
+            _ = tick.tick(), if !cfg!(target_os = "watchos")
+                || (!worker.paused && !worker.queue.is_empty())
+                || worker.output_pending.is_some() || worker.room.is_some() => worker.tick(),
             _ = quick.tick(), if !worker.plugins.is_empty() => worker.plugin_tick(),
             _ = words.tick(), if worker.lines.iter().any(|line| !line.words.is_empty()) => worker.word_tick(),
         }
@@ -1790,6 +1816,41 @@ impl Worker {
         match job {
             #[cfg(target_os = "watchos")]
             Job::AudioChanged => self.tick(),
+            #[cfg(target_os = "watchos")]
+            Job::WatchRemote(command) => self.media_command(command),
+            #[cfg(any(target_os = "watchos", test))]
+            Job::WatchRate { token, bytes_per_sec } => {
+                if token == self.token { self.watch.link.observe(bytes_per_sec); }
+            }
+            Job::AutoQuality => {
+                #[cfg(any(target_os = "watchos", test))]
+                if !self.shared.read(|s| s.watch_auto_quality) {
+                    self.watch.cancel_next();
+                    self.shared.update(|s| {
+                        s.watch_auto_quality = true;
+                        save_settings(s);
+                    });
+                }
+            }
+            Job::PlaybackHealth => {
+                #[cfg(any(target_os = "watchos", test))]
+                self.shared.update(|s| s.playback_health = crate::watch_health::HEALTH.summary());
+            }
+            Job::WatchClock(visible) => {
+                #[cfg(any(target_os = "watchos", test))]
+                {
+                    self.watch_clock = visible;
+                    if visible {
+                        let length = self.queue.get(self.at).map_or(0.0, |song| song.seconds);
+                        self.shared.live(|live| {
+                            live.progress = progress_at(self.position, length);
+                            live.elapsed = convert::clock(self.position);
+                        });
+                    }
+                }
+                #[cfg(not(any(target_os = "watchos", test)))]
+                let _ = visible;
+            }
             #[cfg(any(target_os = "watchos", test))]
             Job::WatchFallback { token, previous, ids } => self.substitute_cached(token, previous, ids),
             Job::Refresh => {
@@ -3503,6 +3564,8 @@ impl Worker {
             }
             Job::SourceIncomplete { token } => {
                 if token == self.token {
+                    #[cfg(target_os = "watchos")]
+                    self.watch.link.observe(0);
                     self.normalization.incomplete();
                     self.tell_loudness();
                 }
@@ -6153,10 +6216,11 @@ impl Worker {
     }
 
     fn set_quality(&mut self, quality: Quality) {
-        if self.shared.read(|s| s.quality == quality) {
+        if self.shared.read(|s| !s.watch_auto_quality && s.quality == quality) {
             return;
         }
         self.shared.update(|s| {
+            s.watch_auto_quality = false;
             s.quality = quality;
             save_settings(s);
         });
@@ -6199,11 +6263,10 @@ impl Worker {
         if !song.file.is_empty() {
             return self.start_local(song);
         }
-        let quality = self.shared.read(|s| s.quality.clone());
         #[cfg(target_os = "watchos")]
-        self.load_watch(song, quality);
+        self.load_watch(song);
         #[cfg(not(target_os = "watchos"))]
-        self.load_online(song, quality);
+        self.load_online(song, self.shared.read(|s| s.quality.clone()));
     }
 
     #[cfg(not(target_os = "watchos"))]
@@ -7168,6 +7231,10 @@ impl Worker {
             self.resume.place(self.at, position);
             return;
         }
+        #[cfg(target_os = "watchos")]
+        if !self.paused && self.stream.as_ref().is_some_and(|stream| !stream.is_complete()) {
+            return self.stop_loading();
+        }
         self.paused = !self.paused;
         if self.paused {
             #[cfg(target_os = "watchos")]
@@ -7251,31 +7318,32 @@ impl Worker {
         }
     }
 
+    fn media_command(&mut self, command: bern::now_playing::Command) {
+        use bern::now_playing::Command;
+        match command {
+            Command::Play if self.paused => self.toggle(),
+            Command::Pause if !self.paused => self.toggle(),
+            Command::Play | Command::Pause => {}
+            Command::Toggle => self.toggle(),
+            Command::Next => self.handle(Job::Next),
+            Command::Previous => self.handle(Job::Previous),
+            Command::Seek(seconds) => {
+                let length = self.shared.read(|s| s.current.as_ref().map_or(0.0, |song| song.seconds));
+                if length > 0.0 {
+                    self.handle(Job::Seek(seconds / length));
+                }
+            }
+            Command::Like(liked) => self.set_like(Some(liked)),
+        }
+    }
+
     /// Where the song is, its lyric line, and the next song when it ends.
     fn tick(&mut self) {
         #[cfg(not(target_os = "watchos"))]
         self.poll_desktop_settings();
 
         // Media keys, headphones, Control Center and the like.
-        for command in bern::now_playing::take_commands() {
-            use bern::now_playing::Command;
-            match command {
-                Command::Play if self.paused => self.toggle(),
-                Command::Pause if !self.paused => self.toggle(),
-                Command::Play | Command::Pause => {}
-                Command::Toggle => self.toggle(),
-                Command::Next => self.handle(Job::Next),
-                Command::Previous => self.handle(Job::Previous),
-                Command::Seek(seconds) => {
-                    let length = self.shared.read(|s| s.current.as_ref().map_or(0.0, |song| song.seconds));
-                    if length > 0.0 {
-                        self.handle(Job::Seek(seconds / length));
-                    }
-                }
-                Command::Like(liked) => self.set_like(Some(liked)),
-            }
-        }
-        // The desktop lyrics' bar; plugins' overlays have none.
+        for command in bern::now_playing::take_commands() { self.media_command(command); }
         #[cfg(not(target_os = "watchos"))]
         for (overlay, button) in bern::overlay::take_presses() {
             if overlay != "lyrics" {
@@ -7310,7 +7378,7 @@ impl Worker {
             && self.normalization.acknowledged(status.effective_gain_db, status.bit_perfect_bypass)
         { self.tell_loudness(); }
         #[cfg(target_os = "watchos")]
-        if self.watch_interrupted(&status) { return; }
+        if self.watch_output_lost(&status) || self.watch_interrupted(&status) { return; }
         if let Some(message) = status.error && status.error_token.is_none_or(|token| token == self.token) {
             self.shared.fail(message);
         }
@@ -7341,9 +7409,8 @@ impl Worker {
         }
         // The system, AirPods or the phone took the audio away: the player
         // says paused, exactly as it now is, until the user plays again.
+        #[cfg(not(target_os = "watchos"))]
         if status.external_pause == Some(self.token) && !self.paused {
-            #[cfg(target_os = "watchos")]
-            self.watch.cancel_next();
             self.paused = true;
             self.position = status.position;
             self.resume.place(self.at, status.position);
@@ -7427,8 +7494,10 @@ impl Worker {
             #[cfg(not(target_os = "watchos"))]
             self.show_counts();
         }
-        // A watch has a whole-second clock and no animated progress bar.
-        if cfg!(target_os = "watchos") && !next_second && status.ended.is_none() && status.playing {
+        // Progress is for the visible watch player only. Resume checkpoints,
+        // media keys and look-ahead continue independently of screen state.
+        #[cfg(target_os = "watchos")]
+        if !self.watch_clock || (!next_second && status.playing) {
             return;
         }
         let (length, line_changed) =
@@ -8007,6 +8076,9 @@ mod tests {
     fn watch_quality_survives_restart_and_uses_a_distinct_source() {
         use super::{Quality::*, audio_cache, initial_state, settings_value, state_from_settings};
         let mut state = initial_state();
+        state.watch_auto_quality = true;
+        assert!(state_from_settings(&settings_value(&state)).watch_auto_quality);
+        state.watch_auto_quality = false;
         for (quality, level) in [
             (Standard, "standard"), (Higher, "higher"), (Exhigh, "exhigh"),
             (Lossless, "lossless"), (Hires, "hires"),
@@ -8014,6 +8086,7 @@ mod tests {
             state.quality = quality;
             let restored = state_from_settings(&settings_value(&state));
             assert_eq!(restored.quality, state.quality);
+            assert!(!restored.watch_auto_quality);
             assert_eq!(audio_cache::quality_tag(&restored.quality), level);
             assert_eq!(audio_cache::cache_key(100, &restored.quality), format!("s100_{level}"));
         }

@@ -1043,6 +1043,9 @@ pub mod enji {
         /// The link that invites someone to the room.
         pub together_link: String,
         pub quality: Quality,
+        pub watch_auto_quality: bool,
+        #[content]
+        pub playback_health: String,
         /// Maximum disk cache size (`5 GB` or `8 GB`).
         pub cache_limit: CacheLimit,
         /// Human-readable current disk cache usage (e.g. `128 MB`).
@@ -1327,6 +1330,9 @@ pub mod enji {
         fn set_cache_limit(&mut self, limit: CacheLimit) -> Result<(), CommandError>;
         /// Clear unprotected cached audio and covers while keeping the playing track.
         fn clear_cache(&mut self) -> Result<(), CommandError>;
+        fn auto_quality(&mut self) -> Result<(), CommandError>;
+        fn show_playback_health(&mut self) -> Result<(), CommandError>;
+        fn watch_clock(&mut self, visible: bool) -> Result<(), CommandError>;
         /// Push this phone's account, sound quality and playback settings to the watch.
         fn push_to_watch(&mut self) -> Result<(), CommandError>;
         /// Read what the watch's cache holds now.

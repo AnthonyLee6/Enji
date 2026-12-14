@@ -813,6 +813,8 @@ pub fn exclusive_available() -> bool {
 pub struct Stream {
     // Already complete files are decoded directly, including seeks on a cache hit.
     cached_path: Option<std::path::PathBuf>,
+    #[cfg(any(target_os = "watchos", test))]
+    start_bytes: usize,
     inner: Arc<(Mutex<Buffer>, Condvar)>,
 }
 
@@ -829,10 +831,19 @@ struct Buffer {
     // Unique while receiving. Only a successful EOF may publish another Arc,
     // after which the bytes are immutable and need no second song-sized copy.
     data: Arc<Vec<u8>>,
+    // Published after successful writes only. If storage fills up, the rest
+    // stays in data, following the last completely written chunk.
+    file_bytes: u64,
+    #[cfg(any(target_os = "watchos", test))]
+    file: Option<Arc<std::fs::File>>,
     total: Option<u64>,
     receipt: Receipt,
     /// Another song started: playback readers stop, even for a complete file.
     cancelled: bool,
+}
+
+impl Buffer {
+    fn received(&self) -> u64 { self.file_bytes + self.data.len() as u64 }
 }
 
 impl Stream {
@@ -840,7 +851,12 @@ impl Stream {
         // The length may come from an untrusted HTTP header or document provider.
         let reserve = total.unwrap_or(0).min(256 * 1024) as usize;
         let buffer = Buffer { total, data: Arc::new(Vec::with_capacity(reserve)), ..Buffer::default() };
-        Self { cached_path: None, inner: Arc::new((Mutex::new(buffer), Condvar::new())) }
+        Self {
+            cached_path: None,
+            #[cfg(any(target_os = "watchos", test))]
+            start_bytes: Self::start_bytes(total, 0.0),
+            inner: Arc::new((Mutex::new(buffer), Condvar::new())),
+        }
     }
 
     #[cfg(any(target_os = "watchos", test))]
@@ -861,8 +877,17 @@ impl Stream {
     }
 
     pub fn push(&self, chunk: &[u8]) {
+        self.publish(chunk, 0);
+    }
+
+    fn publish(&self, chunk: &[u8], _written: u64) {
         self.change(|b| {
             if b.receipt == Receipt::Receiving {
+                #[cfg(any(target_os = "watchos", test))]
+                if b.file.is_some() && b.data.is_empty() && _written == b.file_bytes + chunk.len() as u64 {
+                    b.file_bytes = _written;
+                    return;
+                }
                 Arc::get_mut(&mut b.data).expect("receiving bytes are private").extend_from_slice(chunk);
             }
         });
@@ -873,7 +898,7 @@ impl Stream {
     pub fn finish(&self) {
         self.change(|b| {
             if b.receipt == Receipt::Receiving {
-                let len = b.data.len() as u64;
+                let len = b.received();
                 b.receipt = if len > 0 && b.total.is_none_or(|n| n == len) { Receipt::Complete } else { Receipt::Failed };
                 b.total.get_or_insert(len);
             }
@@ -902,7 +927,7 @@ impl Stream {
     /// complete file; the analysis job has its own cancellation token.
     pub(crate) fn complete_bytes(&self) -> Option<Arc<Vec<u8>>> {
         let b = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        (b.receipt == Receipt::Complete).then(|| Arc::clone(&b.data))
+        (b.receipt == Receipt::Complete && b.file_bytes == 0).then(|| Arc::clone(&b.data))
     }
     pub fn cancelled(&self) -> bool {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
@@ -913,11 +938,37 @@ impl Stream {
     }
 
     #[cfg(any(target_os = "watchos", test))]
-    const START_BYTES: u64 = 96 * 1024;
+    pub(crate) fn watch(total: Option<u64>, seconds: f64, file: Option<std::fs::File>) -> Self {
+        let mut stream = Self::new(total);
+        stream.start_bytes = Self::start_bytes(total, seconds);
+        if let Some(file) = file {
+            stream.change(|b| {
+                b.data = Arc::default();
+                b.file = Some(Arc::new(file));
+            });
+        }
+        stream
+    }
+
+    #[cfg(any(target_os = "watchos", test))]
+    pub(crate) fn cache_chunk(&self, chunk: &[u8], sink: Option<&mut crate::audio_cache::StreamSink>) {
+        let written = sink.map_or(0, |s| { s.write(chunk); s.written() });
+        self.publish(chunk, written);
+    }
+
+    /// Target about three seconds of encoded audio, with conservative bounds
+    /// for missing or incorrect length metadata. The time budget still applies.
+    #[cfg(any(target_os = "watchos", test))]
+    pub(crate) fn start_bytes(total: Option<u64>, seconds: f64) -> usize {
+        let estimated = if seconds.is_finite() && seconds >= 1.0 {
+            (total.unwrap_or(0) as f64 * 3.0 / seconds).ceil() as u64
+        } else { 0 };
+        estimated.clamp(96 * 1024, 1536 * 1024).min(total.unwrap_or(u64::MAX)) as usize
+    }
 
     #[cfg(target_os = "watchos")]
     fn has_prefix(&self) -> bool {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).data.len() >= Self::START_BYTES as usize
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).received() >= self.start_bytes as u64
     }
 
     /// Let the first cellular burst arrive before starting the decoder.
@@ -927,9 +978,9 @@ impl Stream {
         if self.cached_path.is_some() { return; }
         let (lock, arrived) = &*self.inner;
         let buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let target = buffer.total.unwrap_or(Self::START_BYTES).min(Self::START_BYTES) as usize;
+        let target = self.start_bytes;
         let _result = arrived.wait_timeout_while(buffer, budget, |b| {
-            b.receipt == Receipt::Receiving && b.data.len() < target
+            b.receipt == Receipt::Receiving && b.received() < target as u64
         });
     }
 
@@ -956,15 +1007,27 @@ impl Read for Reader {
         if into.is_empty() { return Ok(0); }
         let (lock, arrived) = &*self.stream.inner;
         let mut buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stalled_since: Option<Instant> = None;
-        let mut last_have = buffer.data.len() as u64;
+        let mut changed = Instant::now();
+        let mut last_have = buffer.received();
         loop {
             if buffer.cancelled {
                 return Ok(0);
             }
-            let have = buffer.data.len() as u64;
+            let have = buffer.received();
+            #[cfg(any(target_os = "watchos", test))]
+            if self.at < buffer.file_bytes && let Some(file) = buffer.file.clone() {
+                let available = (buffer.file_bytes - self.at).min(into.len() as u64) as usize;
+                drop(buffer); // File reads must never hold up the download or cancellation.
+                #[cfg(unix)]
+                let n = std::os::unix::fs::FileExt::read_at(&*file, &mut into[..available], self.at)?;
+                #[cfg(windows)]
+                let n = std::os::windows::fs::FileExt::seek_read(&*file, &mut into[..available], self.at)?;
+                if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+                self.at += n as u64;
+                return Ok(n);
+            }
             if self.at < have {
-                let from = self.at as usize;
+                let from = (self.at - buffer.file_bytes) as usize;
                 let n = into.len().min(buffer.data.len() - from);
                 into[..n].copy_from_slice(&buffer.data[from..from + n]);
                 self.at += n as u64;
@@ -976,17 +1039,16 @@ impl Read for Reader {
                 Receipt::Receiving => {
                     if have != last_have {
                         last_have = have;
-                        stalled_since = None;
-                    } else if stalled_since
-                        .get_or_insert_with(Instant::now)
-                        .elapsed()
-                        >= STREAM_STALL_TIMEOUT
-                    {
+                        changed = Instant::now();
+                    } else if changed.elapsed() >= STREAM_STALL_TIMEOUT {
                         return Err(std::io::ErrorKind::TimedOut.into());
                     }
                 }
             }
-            buffer = arrived.wait_timeout(buffer, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+            #[cfg(any(target_os = "watchos", test))]
+            let _waiting = crate::watch_health::HEALTH.waiting();
+            let wait = STREAM_STALL_TIMEOUT.saturating_sub(changed.elapsed());
+            buffer = arrived.wait_timeout(buffer, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
@@ -995,7 +1057,7 @@ impl Seek for Reader {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let (lock, arrived) = &*self.stream.inner;
         let mut buffer = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut last_len = buffer.data.len();
+        let mut last_len = buffer.received();
         let mut changed = Instant::now();
         let end = loop {
             if buffer.cancelled { return Err(std::io::ErrorKind::Interrupted.into()); }
@@ -1003,18 +1065,21 @@ impl Seek for Reader {
                 break total;
             }
             if buffer.receipt != Receipt::Receiving {
-                break buffer.data.len() as u64;
+                break buffer.received();
             }
             if !matches!(to, SeekFrom::End(_)) {
                 break 0;
             }
-            if last_len != buffer.data.len() {
-                last_len = buffer.data.len();
+            if last_len != buffer.received() {
+                last_len = buffer.received();
                 changed = Instant::now();
             } else if changed.elapsed() >= STREAM_STALL_TIMEOUT {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
-            buffer = arrived.wait_timeout(buffer, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+            #[cfg(any(target_os = "watchos", test))]
+            let _waiting = crate::watch_health::HEALTH.waiting();
+            let wait = STREAM_STALL_TIMEOUT.saturating_sub(changed.elapsed());
+            buffer = arrived.wait_timeout(buffer, wait).unwrap_or_else(|e| e.into_inner()).0;
         };
         self.at = match to {
             SeekFrom::Start(at) => Some(at),
@@ -1254,6 +1319,9 @@ pub struct Status {
     pub ended: Option<u64>,
     /// The song of this token was paused externally (e.g. AirPods pulled by iPhone).
     pub external_pause: Option<u64>,
+    // A detach can also occur between songs while waiting for the next URL.
+    #[cfg(any(target_os = "watchos", test))]
+    pub route_lost_while_loading: bool,
     pub error: Option<String>,
     /// Token associated with `error` when tied to a specific track.
     pub error_token: Option<u64>,
@@ -1345,6 +1413,8 @@ impl Audio {
         let now = status.clone();
         status.ended = None;
         status.external_pause = None;
+        #[cfg(any(target_os = "watchos", test))]
+        { status.route_lost_while_loading = false; }
         status.error = None;
         status.error_token = None;
         now
@@ -1527,9 +1597,15 @@ fn run(
         #[cfg(target_os = "watchos")]
         let received = {
             // Commands and audio route notifications wake this wait immediately.
-            let active = current.is_some() && sink.as_ref().is_some_and(|s| !s.is_paused());
             output.expire_park();
-            commands.recv_timeout(Duration::from_millis(if active { 120 } else { 1000 }))
+            if current.is_some() && sink.as_ref().is_some_and(|s| !s.is_paused()) {
+                commands.recv_timeout(Duration::from_millis(120))
+            } else if output.is_parked() {
+                commands.recv_timeout(Duration::from_millis(920))
+            } else {
+                // An idle watch needs no polling. Commands and route events wake recv().
+                commands.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            }
         };
         #[cfg(not(target_os = "watchos"))]
         let received = commands
@@ -1627,8 +1703,11 @@ fn run(
                 }
             }
             Ok(Command::Pause) => {
+                #[cfg(target_os = "watchos")]
+                output.suspend_session();
                 if let Some(active) = &sink {
                     active.pause();
+                    #[cfg(not(target_os = "watchos"))]
                     output.rest();
                 } else if let Some(saved) = &mut suspended {
                     saved.paused = true;
@@ -1636,12 +1715,13 @@ fn run(
             }
             Ok(Command::Resume) => {
                 if let Some(active) = &sink {
+                    // Unpause before the producer wakes so it never queues paused silence.
+                    #[cfg(target_os = "watchos")]
+                    active.play();
                     let woke = output.wake();
                     #[cfg(target_os = "watchos")]
                     {
-                        if woke {
-                            active.play();
-                        } else {
+                        if !woke {
                             active.pause();
                             report(&|s| {
                                 s.external_pause = current;
@@ -1795,19 +1875,18 @@ fn run(
         #[cfg(target_os = "watchos")]
         {
             let pause = output.take_pause_request();
-            if let Some(active) = &sink {
-                let recover = !pause && !active.is_paused() && !active.empty() && !output.is_engine_running();
-                if pause || (recover && !output.wake()) {
-                    active.pause();
-                    output.rest();
-                    report(&|s| s.external_pause = current);
-                }
-            } else if pause {
-                output.rest();
-                if let Some(saved) = &mut suspended {
-                    saved.paused = true;
-                    report(&|s| s.external_pause = current);
-                }
+            let recover = !pause && sink.as_ref().is_some_and(|s| !s.is_paused() && !s.empty())
+                && !output.is_engine_running();
+            if recover { crate::watch_health::HEALTH.engine_stopped(); }
+            if pause || (recover && !output.wake()) {
+                output.suspend_session();
+                if let Some(active) = &sink { active.pause(); }
+                if let Some(saved) = &mut suspended { saved.paused = true; }
+                report(&|s| {
+                    s.external_pause = current;
+                    s.route_lost_while_loading = current.is_none();
+                });
+                notify();
             }
         }
         if looked.elapsed() >= LOOK_AGAIN {
@@ -1896,13 +1975,20 @@ fn run(
             now.active = sink.is_some() || suspended.is_some();
             match &sink {
                 Some(sink) => {
-                    now.position = sink.get_pos().as_secs_f64();
+                    #[cfg(not(target_os = "watchos"))]
+                    { now.position = sink.get_pos().as_secs_f64(); }
                     #[cfg(target_os = "watchos")]
-                    let engine_ok = output.is_engine_running();
+                    let (engine_ok, finished) = {
+                        let running = output.is_engine_running();
+                        let empty = sink.empty();
+                        let queued = output.buffered(empty);
+                        // The decoder runs ahead. Report the audible playhead, including
+                        // when an interruption saves it for a subsequent resume.
+                        now.position = sink.get_pos().saturating_sub(queued).as_secs_f64();
+                        (running, empty && running && queued.is_zero())
+                    };
                     #[cfg(not(target_os = "watchos"))]
                     let engine_ok = true;
-                    #[cfg(target_os = "watchos")]
-                    let finished = sink.empty() && engine_ok && !output.has_queued_audio();
                     #[cfg(not(target_os = "watchos"))]
                     let finished = sink.empty() && !output.is_broken();
                     now.playing = !sink.is_paused() && !sink.empty() && engine_ok;
@@ -2031,6 +2117,61 @@ mod tests {
         // Shared -> bit-perfect DAC -> ordinary USB mixer/shared fallback.
         assert_eq!([false, true, false].map(|route| super::routed_gain(locked, route)), [locked, 0.0, locked]);
         assert_eq!(super::routed_gain(f32::NAN, false), 0.0);
+    }
+
+    #[test]
+    fn watch_partial_cache_rename_seek_and_disk_full_keep_bytes_in_order() {
+        use std::io::{Read, Seek, SeekFrom};
+        let part = std::env::temp_dir().join(format!("enji-{}.part", rand::random::<u64>()));
+        let ready = part.with_extension("audio");
+        std::fs::write(&part, b"abcdef").unwrap();
+        let stream = Stream::watch(Some(10), 1.0, Some(std::fs::File::open(&part).unwrap()));
+        stream.publish(b"abc", 3);
+        let mut reader = stream.reader();
+        let mut out = [0; 10];
+        assert_eq!(reader.read(&mut out).unwrap(), 3);
+        assert_eq!(&out[..3], b"abc");
+        stream.publish(b"def", 6);
+        assert_eq!(stream.inner.0.lock().unwrap().data.capacity(), 0);
+        std::fs::rename(&part, &ready).unwrap();
+        // A failed write leaves the confirmed count at six. Keep only the tail in RAM.
+        stream.publish(b"ghij", 6);
+        stream.finish();
+        assert!(stream.is_complete());
+        assert!(stream.complete_bytes().is_none());
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"abcdefghij");
+        reader.seek(SeekFrom::End(-5)).unwrap();
+        reader.read_exact(&mut out[..5]).unwrap();
+        assert_eq!(&out[..5], b"fghij");
+        drop(reader);
+        drop(stream);
+        std::fs::remove_file(ready).unwrap();
+    }
+
+    #[test]
+    fn watch_cancel_wakes_a_reader_waiting_for_missing_network_data() {
+        use std::{io::Read, sync::mpsc, time::Duration};
+        let input = Stream::watch(Some(128), 10.0, None);
+        let mut reader = input.reader();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(reader.read(&mut [0u8; 12]).unwrap()).unwrap();
+        });
+        assert!(result.recv_timeout(Duration::from_millis(25)).is_err());
+        input.cancel();
+        assert_eq!(result.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn watch_start_buffer_tracks_bitrate_and_bounds_bad_metadata() {
+        assert_eq!(Stream::start_bytes(Some(8_000_000), 200.0), 120_000);
+        assert_eq!(Stream::start_bytes(Some(72_000_000), 180.0), 1_200_000);
+        assert_eq!(Stream::start_bytes(None, 0.0), 96 * 1024);
+        assert_eq!(Stream::start_bytes(Some(777), 99.0), 777);
+        assert_eq!(Stream::start_bytes(Some(u64::MAX), 1.0), 1536 * 1024);
     }
 
     #[test]

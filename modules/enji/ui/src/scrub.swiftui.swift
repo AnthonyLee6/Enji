@@ -35,15 +35,33 @@ private struct EnjiTitle: View {
 // The local origin adjusts long-form audio on this watch, including AirPods.
 // WatchKit handles the volume steps. The time row provides compact feedback.
 private struct EnjiCrownVolume: WKInterfaceObjectRepresentable {
-    func makeWKInterfaceObject(context: Context) -> WKInterfaceVolumeControl {
-        let control = WKInterfaceVolumeControl(origin: .local)
-        DispatchQueue.main.async { [weak control] in control?.focus() }
-        return control
+    let active: Bool
+
+    final class Coordinator {
+        var active = false
     }
 
-    func updateWKInterfaceObject(_ control: WKInterfaceVolumeControl, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
-    static func dismantleWKInterfaceObject(_ control: WKInterfaceVolumeControl, coordinator: ()) {
+    func makeWKInterfaceObject(context: Context) -> WKInterfaceVolumeControl {
+        WKInterfaceVolumeControl(origin: .local)
+    }
+
+    func updateWKInterfaceObject(_ control: WKInterfaceVolumeControl, context: Context) {
+        let state = context.coordinator
+        guard state.active != active else { return }
+        state.active = active
+        if active {
+            DispatchQueue.main.async { [weak control, weak state] in
+                if state?.active == true { control?.focus() }
+            }
+        } else {
+            control.resignFocus()
+        }
+    }
+
+    static func dismantleWKInterfaceObject(_ control: WKInterfaceVolumeControl, coordinator: Coordinator) {
+        coordinator.active = false
         control.resignFocus()
     }
 }
@@ -87,12 +105,17 @@ struct WatchScrubNativeView: View {
 
     #if os(watchOS)
     @Environment(\.scenePhase) private var phase
+    @Environment(\.isLuminanceReduced) private var dim
     @FocusState private var focused: Bool
     @State private var visible = false
     @State private var scrubbing = false
     @State private var titleOpen = false
     @State private var preview: Double?
     private let amber = Color(red: 1, green: 0.56, blue: 0.16)
+
+    private var showTime: Bool {
+        visible && phase == .active && !dim && !titleOpen
+    }
 
     private func endScrub() {
         scrubbing = false
@@ -171,12 +194,12 @@ struct WatchScrubNativeView: View {
                             endScrub()
                         } catch {}
                     }
-            } else if visible && phase == .active && !titleOpen {
-                EnjiCrownVolume().id(props.playing)
-                timeRow
-                EnjiVolumeFeedback()
             } else {
+                if visible && !titleOpen {
+                    EnjiCrownVolume(active: showTime)
+                }
                 timeRow
+                if showTime { EnjiVolumeFeedback() }
             }
         }
         .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit())
@@ -235,7 +258,11 @@ struct WatchScrubNativeView: View {
         .onAppear { visible = true }
         .onDisappear {
             visible = false
+            actions.hideClock()
             endScrub()
+        }
+        .onChange(of: showTime) { _, showing in
+            if showing { actions.showClock() } else { actions.hideClock() }
         }
         .onChange(of: phase) { _, value in if value != .active { endScrub() } }
         .onChange(of: props.track) { _, _ in endScrub() }

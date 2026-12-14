@@ -34,6 +34,8 @@ mod watch_link;
 #[cfg(target_os = "watchos")]
 mod watch_audio;
 #[cfg(any(target_os = "watchos", test))]
+mod watch_health;
+#[cfg(any(target_os = "watchos", test))]
 mod watch_pcm;
 #[cfg(any(target_os = "watchos", test))]
 mod watch_session;
@@ -127,6 +129,12 @@ impl enji::Engine for EnjiEngine {
 
     fn wake(&mut self) {
         self.start();
+        // Bern wakes us for headset and Control Center commands even while
+        // the watch worker is asleep. No periodic polling is needed at rest.
+        #[cfg(target_os = "watchos")]
+        for command in bern::now_playing::take_commands() {
+            let _ = self.submit(Job::WatchRemote(command));
+        }
         #[cfg(target_os = "android")]
         if let Some(asked_at) = self.pending_auto_scan {
             if bern::platform::all_files_allowed() {
@@ -417,6 +425,15 @@ impl enji::Commands for EnjiEngine {
     }
     fn set_cache_limit(&mut self, limit: enji::CacheLimit) -> Result<(), CommandError> {
         self.submit(Job::SetCacheLimit(limit))
+    }
+    fn auto_quality(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::AutoQuality)
+    }
+    fn show_playback_health(&mut self) -> Result<(), CommandError> {
+        self.submit(Job::PlaybackHealth)
+    }
+    fn watch_clock(&mut self, visible: bool) -> Result<(), CommandError> {
+        self.submit(Job::WatchClock(visible))
     }
     fn clear_cache(&mut self) -> Result<(), CommandError> {
         self.submit(Job::ClearCache)

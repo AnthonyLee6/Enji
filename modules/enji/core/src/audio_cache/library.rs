@@ -34,6 +34,13 @@ pub(crate) fn find(id: i64, preferred: &Quality, allow_other: bool) -> Option<(P
         })
 }
 
+/// Auto can reuse any of the three allowed local encodes without opening the radio.
+pub(crate) fn automatic(id: i64) -> Option<Quality> {
+    [Quality::Hires, Quality::Lossless, Quality::Exhigh]
+        .into_iter()
+        .find(|tier| present(id, tier))
+}
+
 /// Do not refresh eviction timestamps just for looking ahead.
 pub(crate) fn present(id: i64, tier: &Quality) -> bool {
     audio_path(id, tier)
@@ -62,6 +69,8 @@ fn track(key: &str) -> Option<i64> {
 pub(crate) fn ids() -> HashSet<i64> {
     super::list_audio_in(&audio_dir())
         .iter()
+        // Legacy low-quality entries remain accessible from the explicit offline list.
+        .filter(|f| !f.key.ends_with("_standard") && !f.key.ends_with("_higher"))
         .filter_map(|f| track(&f.key))
         .collect()
 }

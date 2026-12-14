@@ -1,5 +1,6 @@
 //! Watch-only streaming. The next song owns at most one suspended URLSession
 //! transfer. Only the active song owns a cache writer or can publish Ready.
+use super::watch_quality::{self, Link};
 use super::{CACHED_LIST, Job, SourceLevel, TrackAddress, Worker, normalization, resolve_track};
 use crate::{
     audio::Stream,
@@ -26,6 +27,8 @@ const SLOW: Duration = Duration::from_secs(3);
 
 struct Prepared {
     track: TrackAddress,
+    tier: Quality,
+    fetching: Duration,
     response: Response,
     total: Option<u64>,
     prefix: Vec<u8>,
@@ -46,6 +49,7 @@ impl Drop for Pending {
 
 #[derive(Default)]
 pub(super) struct Playback {
+    pub(super) link: Link,
     active: Option<JoinHandle<()>>,
     next: Option<Pending>,
     attempted: bool,
@@ -87,9 +91,38 @@ impl Playback {
 }
 
 impl Worker {
+    fn watch_tier(&self) -> (Quality, bool) {
+        self.shared.read(|s| {
+            if s.watch_auto_quality {
+                (self.watch.link.tier(), true)
+            } else {
+                (s.quality.clone(), false)
+            }
+        })
+    }
+
+    pub(super) fn watch_output_lost(&mut self, status: &crate::audio::Status) -> bool {
+        let detached = status.route_lost_while_loading && self.shared.read(|s| s.buffering);
+        if !detached && status.external_pause != Some(self.token) {
+            return false;
+        }
+        if self.left_at.is_some() || self.queue.is_empty() {
+            return false;
+        }
+        if status.token == Some(self.token) && self.start_at.is_none() {
+            self.position = status.position;
+        }
+        self.stop_loading();
+        if let Some(message) = &status.error {
+            self.shared.fail(message.clone());
+        }
+        true
+    }
+
     pub(super) fn stop_loading(&mut self) {
         let from = self.start_at.unwrap_or(self.position);
         self.watch.cancel_next();
+        self.audio.pause();
         self.reset_source();
         self.paused = true;
         self.show_left(from, true);
@@ -135,6 +168,7 @@ impl Worker {
             && !stream.is_complete()
         {
             self.watch.reopened = true;
+            self.watch.link.observe(0);
             self.watch.cancel_next();
             self.reload_at(song.clone(), from);
         } else {
@@ -157,12 +191,13 @@ impl Worker {
             || self.room.is_some()
             || self.in_fm()
             || !(0.0..=lead).contains(&remaining)
+            || (remaining > 6.0 && crate::watch_health::HEALTH.changing_scene())
             || !self.stream.as_ref().is_some_and(Stream::is_complete)
         {
             return;
         }
         self.watch.attempted = true;
-        let Some((song, tier)) = self.shared.read(|s| {
+        let Some(song) = self.shared.read(|s| {
             if !s.netease || s.preview || s.mode == PlayMode::RepeatOne {
                 return None;
             }
@@ -181,11 +216,17 @@ impl Worker {
                 && target.id != s.current_id
                 && target.file.is_empty()
                 && !target.unavailable)
-                .then(|| (target.clone(), s.quality.clone()))
+                .then(|| target.clone())
         }) else {
             return;
         };
-        if library::present(song.id, &tier) {
+        let (tier, automatic) = self.watch_tier();
+        let cached = if automatic {
+            library::automatic(song.id).is_some()
+        } else {
+            library::present(song.id, &tier)
+        };
+        if cached {
             return;
         }
         let http = self.http.clone();
@@ -204,7 +245,8 @@ impl Worker {
         });
     }
 
-    pub(super) fn load_watch(&mut self, song: Song, tier: Quality) {
+    pub(super) fn load_watch(&mut self, song: Song) {
+        let (tier, automatic) = self.watch_tier();
         let token = self.token;
         let jobs = self.jobs.clone();
         let previous = self.watch.after_end.take();
@@ -213,7 +255,14 @@ impl Worker {
         let pending = self.watch.next.take().filter(|p| {
             p.id == song.id && p.tier == tier && p.since.elapsed() < Duration::from_secs(25)
         });
-        if let Some((path, actual)) = library::find(song.id, &tier, offline || substitute) {
+        let local = if automatic || substitute {
+            library::automatic(song.id)
+        } else {
+            None
+        };
+        if let Some((path, actual)) =
+            library::find(song.id, local.as_ref().unwrap_or(&tier), offline)
+        {
             play_file(&jobs, token, path, actual);
             return;
         }
@@ -225,11 +274,12 @@ impl Worker {
             return;
         }
         let http = self.http.clone();
+        let analyze = self.shared.read(|s| s.loudness_enabled);
         self.watch.active = Some(tokio::spawn(async move {
             let lead = pending
                 .as_ref()
                 .map_or(Duration::ZERO, |p| p.since.elapsed());
-            let opening = acquire(&http, &song, &tier, pending);
+            let opening = acquire(&http, &song, &tier, pending, automatic);
             tokio::pin!(opening);
             // Give automatic transitions a local escape route on a slow handoff.
             // A foreground selection and a resumed song always keep their identity.
@@ -244,9 +294,17 @@ impl Worker {
                 }
             };
             match result {
-                Ok(prepared) => play_stream(&http, &jobs, token, &song, &tier, prepared).await,
+                Ok(prepared) => play_stream(&http, &jobs, token, &song, prepared, analyze).await,
                 Err(message) => {
-                    if let Some((path, actual)) = library::find(song.id, &tier, true) {
+                    if transient(&message) {
+                        let _ = jobs.send(Job::WatchRate {
+                            token,
+                            bytes_per_sec: 0,
+                        });
+                    }
+                    if let Some(available) = library::automatic(song.id)
+                        && let Some((path, actual)) = library::find(song.id, &available, false)
+                    {
                         play_file(&jobs, token, path, actual);
                         return;
                     }
@@ -358,6 +416,7 @@ async fn prepare(
     warm: bool,
 ) -> Result<Prepared, String> {
     let track = resolve_track(&enji_kit::client(), song, tier).await?;
+    let started = Instant::now();
     let mut response = http
         .get(&track.url)
         .header("Accept-Encoding", "identity")
@@ -371,7 +430,8 @@ async fn prepare(
     }
     // Some clients report remaining bytes once chunk() has been called.
     let total = response.content_length();
-    let mut prefix = Vec::with_capacity(if warm { PREFIX } else { 0 });
+    let target = PREFIX.max(Stream::start_bytes(total, song.seconds));
+    let mut prefix = Vec::with_capacity(if warm { target } else { 0 });
     // Wait for actual data, not merely HTTP headers, before handing off.
     loop {
         match response.chunk().await.map_err(|e| e.to_string())? {
@@ -379,7 +439,7 @@ async fn prepare(
             None if prefix.is_empty() => return Err("音源为空（code -1005）".into()),
             None => break,
         }
-        if !prefix.is_empty() && (!warm || prefix.len() >= PREFIX) {
+        if !prefix.is_empty() && (!warm || prefix.len() >= target) {
             break;
         }
     }
@@ -388,6 +448,8 @@ async fn prepare(
         response.suspend();
     }
     Ok(Prepared {
+        tier: tier.clone(),
+        fetching: started.elapsed(),
         track,
         response,
         total,
@@ -400,7 +462,9 @@ async fn acquire(
     song: &Song,
     tier: &Quality,
     pending: Option<Pending>,
+    automatic: bool,
 ) -> Result<Prepared, String> {
+    let had_prefetch = pending.is_some();
     if let Some(mut pending) = pending
         && let Ok(Ok(Ok(prepared))) = timeout(Duration::from_millis(1400), &mut pending.task).await
     {
@@ -409,18 +473,21 @@ async fn acquire(
         return Ok(prepared);
     }
     // The per-attempt deadline includes metadata, DNS, connection and first byte.
-    let open = || async {
-        timeout(OPEN, prepare(http, song, tier, false))
-            .await
-            .unwrap_or_else(|_| Err("网络连接超时（code -1001）".into()))
-    };
-    match open().await {
+    let floor = if automatic { &Quality::Exhigh } else { tier };
+    let selected = if had_prefetch { floor } else { tier };
+    match open(http, song, selected).await {
         Err(e) if transient(&e) => {
             sleep(Duration::from_millis(1200)).await;
-            open().await
+            open(http, song, floor).await
         }
         result => result,
     }
+}
+
+async fn open(http: &Client, song: &Song, tier: &Quality) -> Result<Prepared, String> {
+    timeout(OPEN, prepare(http, song, tier, false))
+        .await
+        .unwrap_or_else(|_| Err("网络连接超时（code -1001）".into()))
 }
 
 fn valid_range(range: &str, offset: u64, size: u64) -> bool {
@@ -483,10 +550,14 @@ async fn play_stream(
     jobs: &UnboundedSender<Job>,
     token: u64,
     song: &Song,
-    tier: &Quality,
     prepared: Prepared,
+    analyze: bool,
 ) {
+    let resumed = Instant::now();
+    let input_gaps = crate::watch_health::HEALTH.input_gaps();
     let Prepared {
+        tier,
+        fetching,
         track,
         mut response,
         total,
@@ -505,28 +576,39 @@ async fn play_stream(
         token,
         level: SourceLevel::new(key, None, track.preview),
     });
-    let stream = Stream::new(total);
-    stream.push(&prefix);
+    let mut sink = track
+        .cache_quality
+        .as_ref()
+        .filter(|_| !track.preview)
+        .and_then(|actual| audio_cache::begin_stream_cache(song.id, actual));
+    let file = if analyze {
+        None
+    } else {
+        sink.as_ref().and_then(audio_cache::StreamSink::reader)
+    };
+    let stream = Stream::watch(total, song.seconds, file);
+    stream.cache_chunk(&prefix, sink.as_mut());
+    let format = match &track.cache_quality {
+        Some(actual) => format!(
+            "{} · {}",
+            super::quality_label(audio_cache::quality_tag(actual)),
+            track.format
+        ),
+        None => track.format,
+    };
+    let tier = track.cache_quality.unwrap_or(tier);
     if jobs
         .send(Job::Ready {
             token,
             stream: stream.clone(),
             preview: track.preview,
             lines: Vec::new(),
-            format: track.format,
-            cached: None,
+            format,
+            cached: Some(tier.clone()),
         })
         .is_err()
     {
         return;
-    }
-    let mut sink = if !track.preview && track.cacheable {
-        audio_cache::begin_stream_cache(song.id, tier)
-    } else {
-        None
-    };
-    if let Some(sink) = &mut sink {
-        sink.write(&prefix);
     }
     let mut offset = prefix.len() as u64;
     drop(prefix);
@@ -535,10 +617,7 @@ async fn play_stream(
         match timeout(IDLE, response.chunk()).await {
             Ok(Ok(Some(bytes))) => {
                 offset += bytes.len() as u64;
-                stream.push(&bytes);
-                if let Some(sink) = &mut sink {
-                    sink.write(&bytes);
-                }
+                stream.cache_chunk(&bytes, sink.as_mut());
             }
             Ok(Ok(None)) if total.is_none_or(|n| n == offset) => {
                 stream.finish();
@@ -546,10 +625,20 @@ async fn play_stream(
                     return;
                 }
                 if sink.is_some_and(|s| s.finish()) {
-                    library::save(song, tier);
+                    library::save(song, &tier);
                     let _ = jobs.send(Job::PruneCache);
                 }
                 if !track.preview {
+                    if let Some(bytes_per_sec) = watch_quality::sample(
+                        offset,
+                        fetching + resumed.elapsed(),
+                        attempts > 0 || crate::watch_health::HEALTH.input_gaps() != input_gaps,
+                    ) {
+                        let _ = jobs.send(Job::WatchRate {
+                            token,
+                            bytes_per_sec,
+                        });
+                    }
                     let _ = jobs.send(Job::SourceComplete { token, stream });
                 }
                 return;
@@ -584,6 +673,44 @@ mod tests {
 
     fn song(id: i64, index: usize) -> Song {
         enji_kit::convert::song_from_json(&serde_json::json!({"id": id}), index)
+    }
+
+    #[tokio::test]
+    async fn watch_detach_releases_active_and_prebuffer_jobs() {
+        let (active, closed) = tokio::sync::oneshot::channel::<()>();
+        let (next, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let mut playback = Playback {
+            active: Some(tokio::spawn(async move {
+                let _keep = active;
+                std::future::pending().await
+            })),
+            next: Some(Pending {
+                id: 1,
+                tier: Quality::Lossless,
+                since: Instant::now(),
+                task: tokio::spawn(async move {
+                    let _keep = next;
+                    std::future::pending().await
+                }),
+            }),
+            ..Default::default()
+        };
+        tokio::task::yield_now().await;
+        playback.cancel_next();
+        playback.cancel_active();
+        assert!(
+            timeout(Duration::from_secs(1), closed)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_secs(1), cancelled)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(playback.next.is_none() && playback.active.is_none());
     }
 
     #[test]
@@ -637,7 +764,7 @@ mod tests {
             preview: false,
             format: String::new(),
             key: None,
-            cacheable: false,
+            cache_quality: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         play_stream(
@@ -645,13 +772,15 @@ mod tests {
             &tx,
             3,
             &song(12, 0),
-            &Quality::Higher,
             Prepared {
+                tier: Quality::Exhigh,
+                fetching: Duration::ZERO,
                 track,
                 response,
                 total,
                 prefix,
             },
+            false,
         )
         .await;
         let mut ready = false;

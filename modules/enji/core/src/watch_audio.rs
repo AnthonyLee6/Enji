@@ -13,7 +13,7 @@
 //!   `AVAudioEngine` / `AVAudioSourceNode` and re-activating `AVAudioSession` on
 //!   user Play resumes cleanly from the exact playback position.
 
-use crate::{watch_pcm::Pcm, watch_session::SessionEvents};
+use crate::{watch_pcm::{Pcm, RATE}, watch_session::SessionEvents};
 use block2::RcBlock;
 use objc2::{
     AnyThread,
@@ -50,12 +50,12 @@ use std::{
 };
 
 const CHANNELS: u16 = 2;
-const RATE: u32 = 48_000;
 const LONG_FORM_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// The running watchOS output. Lives on the `enji-audio` thread.
 pub struct Output {
     parked: Option<Instant>,
+    session_active: bool,
     controller: Arc<DynamicMixerController<f32>>,
     mixer: Arc<Pcm>,
     muted: Arc<AtomicBool>,
@@ -158,17 +158,8 @@ fn build_engine(
                             std::slice::from_raw_parts_mut(buffers[0].mData.cast::<f32>(), frames);
                         let right =
                             std::slice::from_raw_parts_mut(buffers[1].mData.cast::<f32>(), frames);
-                        if !is_muted && let Some(mut mix) = mixer.read(frames) {
-                            for i in 0..frames {
-                                let l = mix.next().unwrap_or(0.0);
-                                let r = mix.next().unwrap_or(0.0);
-                                if l != 0.0 || r != 0.0 {
-                                    silent = false;
-                                }
-                                left[i] = l;
-                                right[i] = r;
-                            }
-                        } else {
+                        silent = is_muted || !mixer.planar(left, right);
+                        if silent {
                             left.fill(0.0);
                             right.fill(0.0);
                         }
@@ -188,24 +179,8 @@ fn build_engine(
                             buffers[0].mData.cast::<f32>(),
                             usable,
                         );
-                        if !is_muted && let Some(mut mix) = mixer.read(usable / ch) {
-                            for frame in out.chunks_exact_mut(ch) {
-                                let l = mix.next().unwrap_or(0.0);
-                                let r = mix.next().unwrap_or(0.0);
-                                if l != 0.0 || r != 0.0 {
-                                    silent = false;
-                                }
-                                if ch >= 2 {
-                                    frame[0] = l;
-                                    frame[1] = r;
-                                    frame[2..].fill(0.0);
-                                } else {
-                                    frame[0] = (l + r) * 0.5;
-                                }
-                            }
-                        } else {
-                            out.fill(0.0);
-                        }
+                        silent = is_muted || !mixer.interleaved(out, ch);
+                        if silent { out.fill(0.0); }
                     }
                     *is_silence.as_ptr() = Bool::new(silent);
                 }
@@ -231,12 +206,37 @@ fn build_engine(
     Ok((engine, source_node))
 }
 
+// WatchKit sends these for the entire application, including while the
+// playlist or settings page is open. A transition is not an interruption.
+#[link(name = "WatchKit", kind = "framework")]
+unsafe extern "C" {
+    static WKApplicationWillResignActiveNotification: &'static NSString;
+    static WKApplicationDidEnterBackgroundNotification: &'static NSString;
+    static WKApplicationDidBecomeActiveNotification: &'static NSString;
+}
+
 fn register_observers(
+    mixer: &Arc<Pcm>,
     events: &Arc<SessionEvents>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let mut tokens = Vec::new();
     let center = NSNotificationCenter::defaultCenter();
+
+    // The app is transitioning. Top up the existing decoder without touching
+    // the audio session, resetting buffers or starting another download.
+    for name in unsafe { [
+        WKApplicationWillResignActiveNotification,
+        WKApplicationDidEnterBackgroundNotification,
+        WKApplicationDidBecomeActiveNotification,
+    ] } {
+        let pcm = Arc::clone(mixer);
+        let block = RcBlock::new(move |_note: NonNull<NSNotification>| pcm.scene_changed());
+        let tok = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &*block)
+        };
+        tokens.push(tok);
+    }
 
     // 1. AVAudioSessionInterruptionNotification (calls, Siri, iPhone taking over audio focus)
     if let Some(name) = unsafe { AVAudioSessionInterruptionNotification } {
@@ -340,10 +340,11 @@ impl Output {
         let (engine, source_node) = build_engine(Arc::clone(&mixer), Arc::clone(&muted))
             .inspect_err(|_| mixer.close())?;
 
-        let observers = register_observers(&events, wake);
+        let observers = register_observers(&mixer, &events, wake);
 
         Ok(Output {
             parked: None,
+            session_active: false,
             controller,
             mixer,
             muted,
@@ -394,6 +395,7 @@ impl Output {
             self.events.invalidate();
             return false;
         }
+        self.session_active = true;
         let rebuild = self.events.take_rebuild();
         let started = !rebuild && unsafe {
             self.engine.prepare();
@@ -420,7 +422,7 @@ impl Output {
     /// Keep a healthy output for the immediate transition only. There is no
     /// decoder spin or periodic silent track to keep the application alive.
     pub fn park(&mut self) {
-        self.mixer.run(false);
+        self.mixer.stop();
         self.parked = Some(Instant::now());
     }
 
@@ -430,9 +432,27 @@ impl Output {
         }
     }
 
+    pub fn is_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
     pub fn rest(&mut self) {
-        self.parked = None;
+        self.mixer.stop();
+        self.pause_engine();
+    }
+
+    /// Only for a real pause or output loss. Immediate transitions keep the session.
+    pub fn suspend_session(&mut self) {
         self.mixer.run(false);
+        self.pause_engine();
+        if !std::mem::take(&mut self.session_active) { return; }
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            let _ = AVAudioSession::sharedInstance().setActive_error(false);
+        }));
+    }
+
+    fn pause_engine(&mut self) {
+        self.parked = None;
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             if self.engine.isRunning() {
                 self.engine.pause();
@@ -450,8 +470,8 @@ impl Output {
         self.events.take_pause()
     }
 
-    pub fn has_queued_audio(&self) -> bool {
-        self.mixer.has_audio()
+    pub fn buffered(&self, ended: bool) -> Duration {
+        self.mixer.buffered(ended)
     }
 
     /// True if an OS route/config/interruption event requires restarting/rebuilding.

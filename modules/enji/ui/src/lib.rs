@@ -3678,6 +3678,8 @@ pub fn watch_now_playing(
                         NativeText(name: unlike, content: tr! { "zh-Hans" => "取消喜欢", "en" => "Unlike" })
                         NativeAction(id: like, label: tr! { "zh-Hans" => "喜欢", "en" => "Like" }) => app.toggle_like()
                         NativeValue(name: shuffled, value: app.mode == PlayMode::Shuffle)
+                        NativeAction(id: show_clock, label: tr! { "zh-Hans" => "显示播放时间", "en" => "Show elapsed time" }) => app.watch_clock(true)
+                        NativeAction(id: hide_clock, label: tr! { "zh-Hans" => "隐藏播放时间", "en" => "Hide elapsed time" }) => app.watch_clock(false)
                         NativeAction(id: previous, label: tr! { "zh-Hans" => "上一首", "en" => "Previous" }) => app.previous_song()
                         NativeAction(id: toggle, label: tr! { "zh-Hans" => "播放或暂停", "en" => "Play or pause" }) => app.toggle()
                         NativeAction(id: next, label: tr! { "zh-Hans" => "下一首", "en" => "Next" }) => app.next_song()
@@ -5778,7 +5780,7 @@ pub fn web_ui_settings(app: enji::Client, #[session] draft: MainDraft) -> impl V
 #[component]
 pub fn watch_quality_option(app: enji::Client, quality: Quality) -> impl View {
     ui! {
-        if app.quality == quality {
+        if !app.watch_auto_quality && app.quality == quality {
             Button(id: watch_quality_selected, label: quality, icon: "checkmark", prominence: prominent, shape: capsule, height: 44, width: fill) => app.set_quality(quality)
         } else {
             Button(id: watch_quality_option, label: quality, shape: capsule, height: 44, width: fill) => app.set_quality(quality)
@@ -5807,8 +5809,12 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 if app.format != "" {
                     Text(content: tr! { "zh-Hans" => "当前音源 {format}", "en" => "Source: {format}"; format: app.format }, font_size: 12, emphasis: secondary, lines: 2)
                 }
-                watch_quality_option(app: app, quality: Quality::Standard)
-                watch_quality_option(app: app, quality: Quality::Higher)
+                if app.watch_auto_quality {
+                    Button(id: watch_auto_selected, label: tr! { "zh-Hans" => "自动", "en" => "Auto" }, icon: "checkmark", prominence: prominent, shape: capsule, height: 44, width: fill) => app.auto_quality()
+                    Text(content: tr! { "zh-Hans" => "按网速切换 · 极高至 Hi-Res", "en" => "Adapts from Extra High to Hi-Res" }, font_size: 12, emphasis: secondary, lines: 2)
+                } else {
+                    Button(id: watch_auto_quality, label: tr! { "zh-Hans" => "自动", "en" => "Auto" }, icon: "waveform", shape: capsule, height: 44, width: fill) => app.auto_quality()
+                }
                 watch_quality_option(app: app, quality: Quality::Exhigh)
                 watch_quality_option(app: app, quality: Quality::Lossless)
                 watch_quality_option(app: app, quality: Quality::Hires)
@@ -5819,6 +5825,13 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 Text(content: tr! { "zh-Hans" => "缓存", "en" => "Cache" }, style: subheadline, bold: true)
                 Text(content: tr! { "zh-Hans" => "已用 {used} · 上限 {limit}", "en" => "{used} used · cap {limit}"; used: app.cache_usage, limit: app.cache_limit_text }, font_size: 13, emphasis: secondary, lines: 2)
                 Button(id: clear_cache, label: tr! { "zh-Hans" => "清理缓存", "en" => "Clear Cache" }, icon: "trash", shape: capsule, height: 44, width: fill) => app.clear_cache()
+            }
+            Column(gap: 5, align: leading) {
+                Button(id: playback_health, label: tr! { "zh-Hans" => "播放诊断", "en" => "Playback Check" }, icon: "waveform.path.ecg", shape: capsule, height: 44, width: fill) => app.show_playback_health()
+                if app.playback_health != "" {
+                    Text(content: app.playback_health, font_size: 13, emphasis: secondary, lines: 7)
+                    Text(content: tr! { "zh-Hans" => "仅本机 · 再点刷新", "en" => "On device · Tap to refresh" }, font_size: 12, emphasis: secondary)
+                }
             }
             Text(content: tr! { "zh-Hans" => "版本 {version}", "en" => "Version {version}"; version: window.app_version }, style: caption, emphasis: secondary)
         }

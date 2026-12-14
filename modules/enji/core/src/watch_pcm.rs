@@ -1,37 +1,83 @@
-//! Keep HTTP waits, codec work and rodio's seek acknowledgement off the
-//! AVAudioSourceNode callback. Stereo float samples, 20 ms blocks at 48 kHz.
+//! A single decoder supplies preallocated stereo frames to AVAudioSourceNode.
+//! Neither network reads, codec work, wakeups nor producer locks run in render.
+use crate::watch_health::HEALTH;
+use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
-    collections::VecDeque,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::Duration,
 };
 
-const BLOCK: usize = 960 * 2;
-const CAPACITY: usize = 6 * BLOCK;
-const PREROLL: usize = 3 * BLOCK;
+pub(crate) const RATE: u32 = 48_000;
+type Stereo = [f32; 2];
+const BLOCK: usize = RATE as usize / 50; // 20 ms
+const STEADY: usize = 24 * BLOCK; // 480 ms at steady state
+const CAPACITY: usize = 45 * BLOCK; // temporary headroom on watch scene changes
+const PREROLL: usize = 3 * BLOCK; // no extra startup latency
+const REFILL_AFTER: Duration = Duration::from_millis(160);
 
-#[derive(Default)]
 struct State {
-    samples: VecDeque<f32>,
+    writer: Producer<Stereo>,
     running: bool,
     seeking: bool,
     closed: bool,
     epoch: u64,
+    silent_tail: usize,
 }
 
-// The audio callback can consume its own reserve while the decoder is
-// publishing a block. The decoder never needs this lock.
-#[derive(Default)]
+impl State {
+    fn publish(&mut self, block: &[Stereo]) {
+        // Only the decoder produces. Space was checked before decoding.
+        if self.writer.push_entire_slice(block).is_ok() {
+            self.silent_tail = if block.iter().all(|&frame| frame == [0.0; 2]) {
+                (self.silent_tail + block.len()).min(CAPACITY)
+            } else {
+                0
+            };
+        }
+    }
+
+    fn queued(&self, ended: bool) -> usize {
+        let frames = CAPACITY - self.writer.slots();
+        if ended {
+            frames.saturating_sub(self.silent_tail)
+        } else {
+            frames
+        }
+    }
+}
+
 struct Render {
-    samples: VecDeque<f32>,
+    reader: Consumer<Stereo>,
     primed: bool,
 }
 
-#[derive(Default)]
 pub(crate) struct Pcm {
+    // Only the callback and an explicit flush touch the consumer. A seek
+    // may briefly mute it, but even a stalled decoder cannot lock it out.
     render: Mutex<Render>,
     state: Mutex<State>,
     changed: Condvar,
+}
+
+impl Default for Pcm {
+    fn default() -> Self {
+        let (writer, reader) = RingBuffer::new(CAPACITY);
+        Self {
+            render: Mutex::new(Render {
+                reader,
+                primed: false,
+            }),
+            state: Mutex::new(State {
+                writer,
+                running: false,
+                seeking: false,
+                closed: false,
+                epoch: 0,
+                silent_tail: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
 }
 
 impl Pcm {
@@ -39,44 +85,62 @@ impl Pcm {
         mut source: impl Iterator<Item = f32> + Send + 'static,
     ) -> Result<Arc<Self>, String> {
         let pcm = Arc::new(Self::default());
-        pcm.lock().samples.reserve(CAPACITY);
-        pcm.render.lock().unwrap().samples.reserve(2 * CAPACITY);
         let worker = Arc::clone(&pcm);
         std::thread::Builder::new()
             .name("enji-pcm".into())
             .spawn(move || {
-                let mut block = [0.0; BLOCK];
+                // Only this dedicated playback thread handles user-initiated decoding.
+                // It sleeps between bursts and waits indefinitely when paused.
+                #[cfg(target_os = "watchos")]
+                unsafe {
+                    let _ = libc::pthread_set_qos_class_self_np(
+                        libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+                        0,
+                    );
+                }
+                let mut block = [[0.0; 2]; BLOCK];
                 let mut state = worker.lock();
                 loop {
-                    while !state.closed
-                        && !state.seeking
-                        && (!state.running || state.samples.len() > CAPACITY - BLOCK)
-                    {
+                    if state.closed {
+                        return;
+                    }
+                    if !state.seeking && !state.running {
                         state = worker
                             .changed
                             .wait(state)
                             .unwrap_or_else(|e| e.into_inner());
+                        continue;
                     }
-                    if state.closed {
-                        return;
+                    let free = state.writer.slots();
+                    if !state.seeking
+                        && (free < BLOCK
+                            || (free < CAPACITY - STEADY + BLOCK && !HEALTH.changing_scene()))
+                    {
+                        // Refill in bursts. Leave extra space for a transition.
+                        // Pause, seek and close always interrupt the sleep.
+                        state = worker
+                            .changed
+                            .wait_timeout(state, REFILL_AFTER)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                        continue;
                     }
                     let epoch = state.epoch;
                     drop(state);
-                    // Never hold the shared lock across decoder or network calls.
-                    for sample in &mut block {
-                        *sample = source.next().unwrap_or(0.0);
+                    for frame in &mut block {
+                        *frame = [source.next().unwrap_or(0.0), source.next().unwrap_or(0.0)];
                     }
                     state = worker.lock();
                     if state.seeking {
-                        // Drive rodio even with stopped hardware. A seek is acknowledged
-                        // by periodic_access inside the source, not by the audio device.
+                        // Drive rodio's seek acknowledgement even with hardware off.
                         state = worker
                             .changed
                             .wait_timeout(state, Duration::from_millis(3))
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
-                    } else if state.running && state.epoch == epoch {
-                        state.samples.extend(block);
+                    } else if state.epoch == epoch {
+                        // Keep the in-flight block on pause, discard it on a seek/stop.
+                        state.publish(&block);
                     }
                 }
             })
@@ -88,73 +152,103 @@ impl Pcm {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn update(&self, f: impl FnOnce(&mut State)) {
-        let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.lock();
-        f(&mut state);
-        state.epoch = state.epoch.wrapping_add(1);
-        state.samples.clear();
-        render.samples.clear();
-        render.primed = false;
+    pub fn scene_changed(&self) {
+        HEALTH.transition();
         self.changed.notify_one();
     }
 
     pub fn run(&self, on: bool) {
-        self.update(|s| s.running = on);
+        self.lock().running = on;
+        self.changed.notify_one();
     }
 
+    fn reset(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.lock();
+        change(&mut state);
+        state.epoch = state.epoch.wrapping_add(1);
+        state.silent_tail = 0;
+        let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
+        render.primed = false;
+        let remaining = render.reader.slots();
+        if let Ok(chunk) = render.reader.read_chunk(remaining) {
+            chunk.commit_all();
+        }
+        self.changed.notify_one();
+    }
+
+    pub fn stop(&self) {
+        self.reset(|s| s.running = false);
+    }
     pub fn seek(&self, on: bool) {
-        self.update(|s| s.seeking = on);
+        self.reset(|s| s.seeking = on);
     }
-
     pub fn close(&self) {
-        self.update(|s| s.closed = true);
+        self.reset(|s| s.closed = true);
     }
 
-    /// A song may have left the decoder but still have a short audible tail.
-    pub fn has_audio(&self) -> bool {
-        let render = self.render.lock().unwrap_or_else(|e| e.into_inner());
-        render.samples.iter().any(|&sample| sample != 0.0)
-            || self.lock().samples.iter().any(|&sample| sample != 0.0)
+    /// Never scan or lock the render queue when checking the tail of a song.
+    pub fn buffered(&self, ended: bool) -> Duration {
+        Duration::from_secs_f64(self.lock().queued(ended) as f64 / f64::from(RATE))
     }
 
-    pub fn read(&self, frames: usize) -> Option<Frames<'_>> {
-        let mut state = self.render.try_lock().ok()?;
-        let needed = frames.saturating_mul(2).min(CAPACITY - BLOCK);
-        if (state.samples.len() <= PREROLL || state.samples.len() < needed)
-            && let Ok(mut decoder) = self.state.try_lock()
-            && !decoder.samples.is_empty()
-        {
-            state.samples.append(&mut decoder.samples);
-            self.changed.notify_one();
+    /// The two slices are the parts before and after a ring wrap.
+    fn render(&self, frames: usize, write: impl FnOnce(&[Stereo], &[Stereo])) -> bool {
+        let Ok(mut render) = self.render.try_lock() else {
+            return false;
+        };
+        let available = render.reader.slots();
+        if frames == 0 {
+            return false;
         }
-        // After an underrun, let the decoder get ahead again instead of
-        // alternating fragments of sound and silence on each callback.
-        if state.samples.len() < needed || (!state.primed && state.samples.len() < PREROLL) {
-            state.primed = false;
-            return None;
+        if available < frames || (!render.primed && available < PREROLL) {
+            if render.primed {
+                HEALTH.underrun();
+                render.primed = false;
+            }
+            return false;
         }
-        state.primed = true;
-        Some(Frames { state })
+        render.primed = true;
+        let Ok(chunk) = render.reader.read_chunk(frames) else {
+            return false;
+        };
+        let (first, second) = chunk.as_slices();
+        write(first, second);
+        chunk.commit_all();
+        true
     }
-}
 
-pub(crate) struct Frames<'a> {
-    state: MutexGuard<'a, Render>,
-}
-
-impl Iterator for Frames<'_> {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        self.state.samples.pop_front()
+    pub fn planar(&self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let frames = left.len().min(right.len());
+        self.render(frames, |first, second| {
+            let (la, lb) = left.split_at_mut(first.len());
+            let (ra, rb) = right.split_at_mut(first.len());
+            for (input, l, r) in [(first, la, ra), (second, lb, rb)] {
+                for ((l, r), &[a, b]) in l.iter_mut().zip(r).zip(input) {
+                    *l = a;
+                    *r = b;
+                }
+            }
+        })
     }
-}
 
-impl Drop for Frames<'_> {
-    fn drop(&mut self) {
-        if self.state.samples.is_empty() {
-            self.state.primed = false;
+    pub fn interleaved(&self, out: &mut [f32], channels: usize) -> bool {
+        if channels == 0 {
+            return false;
         }
+        self.render(out.len() / channels, |first, second| {
+            for (frame, &[l, r]) in out
+                .chunks_exact_mut(channels)
+                .zip(first.iter().chain(second))
+            {
+                if channels == 1 {
+                    frame[0] = (l + r) * 0.5;
+                } else {
+                    frame[0] = l;
+                    frame[1] = r;
+                    frame[2..].fill(0.0);
+                }
+            }
+        })
     }
 }
 
@@ -162,6 +256,15 @@ impl Drop for Frames<'_> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    fn take(pcm: &Pcm, n: usize) -> Option<Vec<Stereo>> {
+        let mut out = Vec::new();
+        pcm.render(n, |a, b| {
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+        })
+        .then_some(out)
+    }
 
     #[test]
     fn stalled_decoder_does_not_hold_render_lock() {
@@ -175,46 +278,103 @@ mod tests {
         .unwrap();
         pcm.run(true);
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(pcm.read(512).is_none());
+        assert!(take(&pcm, 512).is_none());
         pcm.run(false);
         pcm.close();
         resume.send(()).unwrap();
     }
 
     #[test]
-    fn underrun_reprimes_and_seek_discards_old_audio() {
+    fn watch_underrun_reprimes_and_seek_discards_old_audio() {
         let pcm = Pcm::default();
-        pcm.lock().samples.extend([0.5; PREROLL - 2]);
-        assert!(pcm.read(512).is_none());
-        pcm.lock().samples.extend([0.5; 2]);
-        assert_eq!(pcm.read(1).unwrap().take(PREROLL - 2).count(), PREROLL - 2);
-        assert!(pcm.read(512).is_none());
-        assert!(pcm.read(1).is_none());
-        pcm.lock().samples.extend([0.2; PREROLL]);
-        assert_eq!(pcm.read(1).unwrap().next(), Some(0.5));
-        assert!(pcm.has_audio());
+        pcm.lock().publish(&[[0.5; 2]; PREROLL - 1]);
+        assert!(take(&pcm, 512).is_none());
+        pcm.lock().publish(&[[0.5; 2]]);
+        assert_eq!(take(&pcm, PREROLL - 1).unwrap().len(), PREROLL - 1);
+        assert!(take(&pcm, 512).is_none());
+        assert!(take(&pcm, 1).is_none());
+        pcm.lock().publish(&[[0.2; 2]; PREROLL]);
+        assert_eq!(take(&pcm, 1).unwrap(), vec![[0.5; 2]]);
+        assert!(!pcm.buffered(true).is_zero());
         pcm.seek(true);
-        assert!(!pcm.has_audio());
+        assert!(pcm.buffered(true).is_zero());
         pcm.seek(false);
-        assert!(pcm.read(1).is_none());
+        assert!(take(&pcm, 1).is_none());
     }
 
     #[test]
-    fn watch_audio_continues_while_decoder_is_publishing() {
+    fn watch_render_drains_300ms_while_producer_is_blocked_and_preserves_the_tail() {
         let pcm = Pcm::default();
-        pcm.lock().samples.extend((0..CAPACITY).map(|i| i as f32));
-        assert_eq!(pcm.read(1).unwrap().next(), Some(0.0));
+        let song = (0..STEADY)
+            .map(|i| [i as f32, -(i as f32)])
+            .collect::<Vec<_>>();
+        pcm.lock().publish(&song);
+        let mut offset = 0;
         {
             let _busy = pcm.lock();
-            let mut frames = pcm.read(512).unwrap();
-            for i in 1..=CAPACITY - BLOCK {
-                assert_eq!(frames.next(), Some(i as f32));
+            for size in [4096, 512, 1024, 4096, 2048, 4096] {
+                assert_eq!(take(&pcm, size).unwrap(), song[offset..offset + size]);
+                offset += size;
             }
         }
-        pcm.lock().samples.extend([0.5; BLOCK]);
-        let mut frames = pcm.read(512).unwrap();
-        assert_eq!(frames.nth(BLOCK - 2), Some((CAPACITY - 1) as f32));
-        assert_eq!(frames.next(), Some(0.5));
+        pcm.run(false);
+        pcm.run(true);
+        pcm.lock().publish(&[[0.0; 2]; BLOCK]);
+        assert!(!pcm.buffered(true).is_zero());
+        assert_eq!(take(&pcm, STEADY - offset).unwrap(), song[offset..]);
+        assert!(pcm.buffered(true).is_zero());
+        pcm.stop();
+        assert!(take(&pcm, 1).is_none());
+    }
+
+    #[test]
+    fn watch_scene_change_tops_up_without_reset_or_paused_decode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let pcm = Pcm::new(std::iter::from_fn(move || {
+            let n = count.fetch_add(1, Ordering::Relaxed);
+            Some(n as f32)
+        }))
+        .unwrap();
+        pcm.run(true);
+        let wait_for = |frames| {
+            let start = std::time::Instant::now();
+            while pcm.lock().queued(false) < frames {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_for(STEADY);
+        pcm.scene_changed();
+        wait_for(CAPACITY);
+        pcm.run(false);
+        let start = calls.load(Ordering::Relaxed);
+        let frames = take(&pcm, RATE as usize * 8 / 10).unwrap();
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(*frame, [(i * 2) as f32, (i * 2 + 1) as f32]);
+        }
+        pcm.scene_changed();
+        std::thread::sleep(REFILL_AFTER + Duration::from_millis(25));
+        assert_eq!(start, calls.load(Ordering::Relaxed));
+        pcm.close();
+    }
+
+    #[test]
+    fn watch_ring_wrap_handles_planar_stereo_mono_and_multichannel() {
+        let pcm = Pcm::default();
+        pcm.lock().publish(&vec![[1., 2.]; CAPACITY]);
+        take(&pcm, CAPACITY - 2).unwrap();
+        pcm.lock().publish(&[[3., 4.]; BLOCK]);
+        let (mut l, mut r) = ([0.; 4], [0.; 4]);
+        assert!(pcm.planar(&mut l, &mut r));
+        assert_eq!(l, [1., 1., 3., 3.]);
+        assert_eq!(r, [2., 2., 4., 4.]);
+        let mut out = [-1.; 4];
+        assert!(pcm.interleaved(&mut out, 4));
+        assert_eq!(out, [3., 4., 0., 0.]);
+        assert!(pcm.interleaved(&mut out, 1));
+        assert_eq!(out, [3.5; 4]);
     }
 
     #[test]
