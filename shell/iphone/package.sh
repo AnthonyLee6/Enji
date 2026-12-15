@@ -17,7 +17,8 @@ info.update(CFBundleIdentifier=bundle, CFBundleName='Enji Music', CFBundleDispla
             CFBundleDevelopmentRegion='zh-Hans', CFBundleLocalizations=['zh-Hans','en'],
             CFBundleShortVersionString=version, CFBundleVersion=version, MinimumOSVersion='16.0',
             CFBundleSupportedPlatforms=['iPhoneOS'], UIDeviceFamily=[1], LSRequiresIPhoneOS=True,
-            NSCalendarsFullAccessUsageDescription="手表端在日历添加并更新 Enji 续签提醒，避免重复。",
+            NSCalendarsFullAccessUsageDescription="按手表发来的时间添加 Enji 续签提醒，提前续签时更新原提醒以避免重复。",
+            NSCalendarsUsageDescription="添加并更新 Enji 手表续签提醒。",
             UILaunchScreen={}, UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait'])
 Path(app, 'Info.plist').write_bytes(plistlib.dumps(info))
 PY
