@@ -107,11 +107,74 @@ private final class RenewalCalendar: NSObject, ObservableObject, WCSessionDelega
         Task { @MainActor in self.acknowledge(date) }
     }
 
+    private func addAlert() async throws {
+        let content = UNMutableNotificationContent()
+        content.title = "Enji 即将过期，请用电脑续签"
+        content.body = "双击电脑桌面「Enji 手表续签」，完成后在手表打开一次 Enji。"
+        content.sound = .default
+        let date = Date(timeIntervalSince1970: Double(requested))
+        let trigger = UNTimeIntervalNotificationTrigger(
+            timeInterval: max(1, date.timeIntervalSinceNow), repeats: false
+        )
+        try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+        if defaults.integer(forKey: "renewal.calendar") == requested {
+            acknowledge(requested)
+        } else {
+            defaults.set(plan.cycle, forKey: "renewal.saved")
+            showSaved(calendar: false)
+        }
+    }
+
+    func refreshStatus() {
+        guard !pending, attempted else { return }
+        let saved = (plan.scheduled || defaults.string(forKey: "renewal.saved") == plan.cycle)
+            && defaults.integer(forKey: "renewal.date") > 0
+        if saved { requested = defaults.integer(forKey: "renewal.date") }
+        guard requested > 0 else { return }
+        let calendarSaved = defaults.integer(forKey: "renewal.calendar") == requested
+        if calendarSaved || requested <= Int(Date().timeIntervalSince1970) {
+            if saved || calendarSaved { showSaved(calendar: calendarSaved) }
+            return
+        }
+        pending = true
+        Task { @MainActor in
+            defer { pending = false }
+            let settings = await center.notificationSettings()
+            if defaults.integer(forKey: "renewal.calendar") == requested { return }
+            switch settings.authorizationStatus {
+            case .denied:
+                message = "请在系统设置中允许 Enji 通知，再点重试"
+                canRetry = true
+            case .authorized, .provisional:
+                let requests = await center.pendingNotificationRequests()
+                if defaults.integer(forKey: "renewal.calendar") == requested { return }
+                if requests.contains(where: { $0.identifier == identifier }) {
+                    defaults.set(plan.cycle, forKey: "renewal.saved")
+                    showSaved(calendar: false)
+                } else if requested <= Int(Date().timeIntervalSince1970) {
+                    showSaved(calendar: false)
+                } else {
+                    do {
+                        try await addAlert()
+                    } catch {
+                        if defaults.integer(forKey: "renewal.calendar") != requested {
+                            message = "未能安排续签通知，请重试"
+                            canRetry = true
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
     func schedule(retry: Bool = false) {
         guard !pending, !attempted || retry else { return }
         attempted = true
         canRetry = false
-        let saved = plan.scheduled || defaults.string(forKey: "renewal.saved") == plan.cycle
+        let saved = (plan.scheduled || defaults.string(forKey: "renewal.saved") == plan.cycle)
+            && defaults.integer(forKey: "renewal.date") > 0
         if saved {
             requested = defaults.integer(forKey: "renewal.date")
         } else {
@@ -119,18 +182,36 @@ private final class RenewalCalendar: NSObject, ObservableObject, WCSessionDelega
             defaults.set(requested, forKey: "renewal.date")
         }
         let calendarSaved = defaults.integer(forKey: "renewal.calendar") == requested
-        if saved { showSaved(calendar: calendarSaved) }
+        if saved || calendarSaved { showSaved(calendar: calendarSaved) }
         if calendarSaved || requested <= Int(Date().timeIntervalSince1970) { return }
         if WCSession.isSupported() {
             let session = WCSession.default
             if session.activationState == .activated { sync() }
             else { session.delegate = self; session.activate() }
         }
-        guard !saved else { return }
         pending = true
         Task { @MainActor in
             defer { pending = false }
             do {
+                // Preferences survive an overwrite. They cannot prove that the
+                // system still has our alert or that permission is still granted.
+                if saved {
+                    let settings = await center.notificationSettings()
+                    if defaults.integer(forKey: "renewal.calendar") == requested { return }
+                    if settings.authorizationStatus == .denied {
+                        message = "请在系统设置中允许 Enji 通知，再点重试"
+                        canRetry = true
+                        return
+                    }
+                    let requests = await center.pendingNotificationRequests()
+                    if defaults.integer(forKey: "renewal.calendar") == requested { return }
+                    if requests.contains(where: { $0.identifier == identifier }) { return }
+                    if requested <= Int(Date().timeIntervalSince1970) {
+                        showSaved(calendar: false)
+                        return
+                    }
+                }
+                if defaults.integer(forKey: "renewal.calendar") == requested { return }
                 guard try await center.requestAuthorization(options: [.alert, .sound]) else {
                     if defaults.integer(forKey: "renewal.calendar") != requested {
                         message = "请在系统设置中允许 Enji 通知，再点重试"
@@ -139,21 +220,7 @@ private final class RenewalCalendar: NSObject, ObservableObject, WCSessionDelega
                     return
                 }
                 if defaults.integer(forKey: "renewal.calendar") == requested { return }
-                let content = UNMutableNotificationContent()
-                content.title = "Enji 即将过期，请用电脑续签"
-                content.body = "双击电脑桌面「Enji 手表续签」，完成后在手表打开一次 Enji。"
-                content.sound = .default
-                let date = Date(timeIntervalSince1970: Double(requested))
-                let trigger = UNTimeIntervalNotificationTrigger(
-                    timeInterval: max(1, date.timeIntervalSinceNow), repeats: false
-                )
-                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
-                if defaults.integer(forKey: "renewal.calendar") == requested {
-                    acknowledge(requested)
-                } else {
-                    defaults.set(plan.cycle, forKey: "renewal.saved")
-                    showSaved(calendar: false)
-                }
+                try await addAlert()
             } catch {
                 if defaults.integer(forKey: "renewal.calendar") != requested {
                     message = "未能安排续签通知，请重试"
@@ -180,6 +247,10 @@ struct RenewalCalendarNativeView: View {
                 if calendar.canRetry {
                     Button(action: actions.retry) { Text(verbatim: props.retryLabel) }
                 }
+            }
+            .onAppear { calendar.refreshStatus() }
+            .onChange(of: phase) { _, value in
+                if value == .active { calendar.refreshStatus() }
             }
         } else {
             Color.clear.frame(width: 0, height: 0)

@@ -10,7 +10,7 @@ use sha1::{Digest, Sha1};
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, Cursor, Read, Write},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
@@ -135,11 +135,21 @@ pub fn online_key(id: i64, data: &Value) -> Option<String> {
 /// Last resort for a complete source with no trustworthy version identifier.
 /// Never hash a growing stream or hold its mutex for the duration of the hash.
 pub fn content_key(stream: &Stream, cancel: &AtomicBool) -> Option<String> {
-    let bytes = stream.complete_bytes()?;
     let mut hash = Sha1::new();
-    for chunk in bytes.chunks(256 * 1024) {
-        if cancel.load(Ordering::Relaxed) { return None; }
-        hash.update(chunk);
+    if let Some(bytes) = stream.complete_bytes() {
+        for chunk in bytes.chunks(256 * 1024) {
+            if cancel.load(Ordering::Relaxed) { return None; }
+            hash.update(chunk);
+        }
+    } else {
+        let mut reader = sealed_reader(stream)?;
+        let mut scratch = vec![0; 64 * 1024];
+        while reader.at < stream.total()? {
+            if cancel.load(Ordering::Relaxed) { return None; }
+            let n = reader.read(&mut scratch).ok()?;
+            if n == 0 { return None; }
+            hash.update(&scratch[..n]);
+        }
     }
     (!cancel.load(Ordering::Relaxed)).then(|| format!("bytes-v1:{}", hex(&hash.finalize())))
 }
@@ -219,14 +229,58 @@ impl AsRef<[u8]> for Bytes {
     fn as_ref(&self) -> &[u8] { self.0.as_slice() }
 }
 
+// A completed cache file can be read independently of playback, even after
+// its atomic rename. Never let the analyzer wait on an unfinished download.
+fn sealed_reader(stream: &Stream) -> Option<super::Reader> {
+    (stream.cached_path.is_none() && stream.is_complete() && !stream.cancelled())
+        .then(|| stream.reader())
+}
+
+// Large ID3 covers should be skipped, not copied into the header window.
+fn disk_header(stream: &Stream) -> Option<([u8; 10], u64)> {
+    let mut reader = sealed_reader(stream)?;
+    let mut header = [0; 10];
+    loop {
+        let offset = reader.at;
+        reader.read_exact(&mut header).ok()?;
+        if !header.starts_with(b"ID3") {
+            return Some((header, offset));
+        }
+        reader.seek(SeekFrom::Current(id3_size(&header)? as i64)).ok()?;
+    }
+}
+
+// Skip large tags and artwork between the RIFF header and its layout.
+fn disk_wave_layout(stream: &Stream, start: u64, channels: Channels) -> Option<bool> {
+    let mut reader = sealed_reader(stream)?;
+    reader.seek(SeekFrom::Start(start.checked_add(12)?)).ok()?;
+    let mut header = [0; 8];
+    loop {
+        reader.read_exact(&mut header).ok()?;
+        let len = u64::from(u32::from_le_bytes(header[4..].try_into().ok()?));
+        if reader.at.checked_add(len)? > stream.total()? { return None; }
+        if &header[..4] == b"fmt " {
+            if len < 40 { return Some(false); }
+            let mut fmt = [0; 40];
+            reader.read_exact(&mut fmt).ok()?;
+            return Some(fmt.starts_with(&0xfffeu16.to_le_bytes())
+                && u32::from_le_bytes(fmt[20..24].try_into().ok()?) == channels.bits());
+        }
+        reader.seek(SeekFrom::Current((len + len % 2) as i64)).ok()?;
+    }
+}
+
+fn id3_size(header: &[u8]) -> Option<usize> {
+    if !matches!(header[3], 2..=4) || header[6..].iter().any(|b| b & 0x80 != 0) { return None; }
+    let size = header[6..].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b));
+    Some(size + if header[3] == 4 && header[5] & 0x10 != 0 { 10 } else { 0 })
+}
+
 /// Skip only complete leading ID3v2 tags; don't scan a picture for audio sync.
 fn after_id3(mut bytes: &[u8]) -> Option<&[u8]> {
     while bytes.starts_with(b"ID3") {
         let header = bytes.get(..10)?;
-        if !matches!(header[3], 2..=4) || header[6..].iter().any(|b| b & 0x80 != 0) { return None; }
-        let size = header[6..].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b));
-        let footer = if header[3] == 4 && header[5] & 0x10 != 0 { 10 } else { 0 };
-        bytes = bytes.get(10 + size + footer..)?;
+        bytes = bytes.get(10 + id3_size(header)?..)?;
     }
     Some(bytes)
 }
@@ -278,6 +332,65 @@ impl RawFrames<'_> {
     }
 }
 
+// Keep the same torn-frame checks for file-backed MP3/ADTS. Reuse a small
+// packet buffer and look ahead only once for a leading Xing/Info frame.
+struct DiskFrames {
+    file: BufReader<super::Reader>,
+    scratch: Vec<u8>,
+    left: u64,
+}
+
+impl DiskFrames {
+    fn new(stream: &Stream, start: u64) -> Option<Self> {
+        let mut reader = sealed_reader(stream)?;
+        reader.seek(SeekFrom::Start(start)).ok()?;
+        Some(Self {
+            file: BufReader::with_capacity(64 * 1024, reader),
+            scratch: Vec::new(),
+            left: stream.total()?.checked_sub(start)?,
+        })
+    }
+
+    fn accept(&mut self, raw: &mut RawFrames<'_>, packet: &[u8]) -> Option<()> {
+        let extra = if raw.adts { 7 } else if raw.first { 4096 } else { 0 };
+        let n = self.left.min(packet.len().checked_add(extra)? as u64) as usize;
+        self.scratch.resize(n, 0);
+        self.file.read_exact(&mut self.scratch).ok()?;
+        let mut frame = RawFrames {
+            remaining: &self.scratch, first: raw.first, counted: raw.counted, adts: raw.adts,
+        };
+        frame.accept(packet)?;
+        raw.first = false;
+        raw.counted = frame.counted;
+        let unused = frame.remaining.len();
+        if unused != 0 { self.file.seek_relative(-(unused as i64)).ok()?; }
+        self.left -= (n - unused) as u64;
+        Some(())
+    }
+
+    fn complete(&mut self) -> Option<bool> {
+        if self.left == 0 { return Some(true); }
+        let start = self.file.stream_position().ok()?;
+        let mut end = start.checked_add(self.left)?;
+        let mut marker = [0; 8];
+        if self.left >= 128 {
+            self.file.seek(SeekFrom::Start(end - 128)).ok()?;
+            self.file.read_exact(&mut marker).ok()?;
+            if marker.starts_with(b"TAG") { end -= 128; }
+        }
+        let len = end - start;
+        if len < 32 { return Some(len == 0); }
+        self.file.seek(SeekFrom::Start(end - 32)).ok()?;
+        let mut footer = [0; 32];
+        self.file.read_exact(&mut footer).ok()?;
+        if !footer.starts_with(b"APETAGEX") { return Some(false); }
+        let size = u64::from(u32::from_le_bytes(footer[12..16].try_into().ok()?));
+        self.file.seek(SeekFrom::Start(start)).ok()?;
+        self.file.read_exact(&mut marker).ok()?;
+        Some(size >= 32 && (size == len || (marker == *b"APETAGEX" && size + 32 == len)))
+    }
+}
+
 /// The RIFF reader synthesizes a speaker mask from just a channel count when
 /// WAVEFORMATEXTENSIBLE is missing, and repairs incorrect explicit masks. Do
 /// not use either guess when deciding which channel is LFE or surround.
@@ -325,15 +438,22 @@ fn channel_map(mask: Channels) -> Option<Vec<Channel>> {
 /// decoding must also finish, preserve layout and account for the full track.
 pub fn measure(stream: &Stream, expected_seconds: f64, cancel: &AtomicBool) -> Option<Info> {
     if cancel.load(Ordering::Relaxed) { return None; }
-    let bytes = stream.complete_bytes()?;
-    let payload = after_id3(&bytes)?;
-    let source = Cursor::new(Bytes(Arc::clone(&bytes)));
-    let mut input = TrackDecoder::open(Box::new(source), true).ok()?;
+    let bytes = stream.complete_bytes();
+    let header;
+    let (payload, start, source): (&[u8], u64, Box<dyn super::MediaSource>) = if let Some(data) = &bytes {
+        let body = after_id3(data)?;
+        (body, (data.len() - body.len()) as u64, Box::new(Cursor::new(Bytes(Arc::clone(data)))))
+    } else {
+        let offset;
+        (header, offset) = disk_header(stream)?;
+        (&header, offset, Box::new(sealed_reader(stream)?))
+    };
+    let mut input = TrackDecoder::open(source, true).ok()?;
     let sized_form = payload.starts_with(b"RIFF") || payload.starts_with(b"FORM");
     if sized_form {
         let len = payload.get(4..8)?.try_into().ok()?;
         let size = if payload.starts_with(b"RIFF") { u32::from_le_bytes(len) } else { u32::from_be_bytes(len) };
-        if u64::from(size) + 8 > payload.len() as u64 { return None; }
+        if u64::from(size) + 8 > stream.total()?.checked_sub(start)? { return None; }
     }
     let mp4 = payload.get(4..8).is_some_and(|w| [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"moof", b"styp"].iter().any(|tag| w == tag.as_slice()));
     let mut raw = if sized_form || mp4 || payload.starts_with(b"OggS") || payload.starts_with(b"fLaC") {
@@ -344,6 +464,7 @@ pub fn measure(stream: &Stream, expected_seconds: f64, cancel: &AtomicBool) -> O
         if !adts && !matches!(input.params.codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3) { return None; }
         Some(RawFrames { remaining: payload, adts, first: true, counted: false })
     };
+    let mut disk = if raw.is_some() && bytes.is_none() { Some(DiskFrames::new(stream, start)?) } else { None };
     let mut analysis: Option<(SignalSpec, EbuR128, SampleBuffer<f32>)> = None;
     let mut frames = 0u64;
     let mut packet_end = None;
@@ -357,7 +478,10 @@ pub fn measure(stream: &Stream, expected_seconds: f64, cancel: &AtomicBool) -> O
         if packet.track_id() != input.track { continue; }
         if packet.buf().is_empty() || packet_end.is_some_and(|at| packet.ts() > at) { return None; }
         packet_end = Some(packet.ts().checked_add(packet.dur())?);
-        if let Some(extents) = &mut raw { extents.accept(packet.buf())?; }
+        if let Some(extents) = &mut raw {
+            if let Some(disk) = &mut disk { disk.accept(extents, packet.buf())?; }
+            else { extents.accept(packet.buf())?; }
+        }
         // Unlike playback, never conceal a corrupt packet or continue through a reset.
         let decoded = input.codec.decode(&packet).ok()?;
         let spec = *decoded.spec();
@@ -368,7 +492,9 @@ pub fn measure(stream: &Stream, expected_seconds: f64, cancel: &AtomicBool) -> O
         }
         if count == 0 { continue; }
         if analysis.is_none() {
-            if !known_layout(payload, spec.channels) { return None; }
+            if bytes.is_none() && n > 2 && payload.starts_with(b"RIFF") {
+                if !disk_wave_layout(stream, start, spec.channels)? { return None; }
+            } else if !known_layout(payload, spec.channels) { return None; }
             let mut meter = EbuR128::new(n as u32, spec.rate, Mode::I | Mode::TRUE_PEAK | Mode::HISTOGRAM).ok()?;
             meter.set_channel_map(&channel_map(spec.channels)?).ok()?;
             analysis = Some((spec, meter, SampleBuffer::new(count as u64, spec)));
@@ -387,7 +513,9 @@ pub fn measure(stream: &Stream, expected_seconds: f64, cancel: &AtomicBool) -> O
     if verified == Some(false) || cancel.load(Ordering::Relaxed) { return None; }
     // n_frames is in the container's time base; MP4 need not use a PCM
     // frame as a timestamp unit. Do not accept a short final packet as EOF.
-    if raw.as_ref().is_some_and(|r| !r.complete()) { return None; }
+    if let Some(disk) = &mut disk {
+        if !disk.complete()? { return None; }
+    } else if raw.as_ref().is_some_and(|r| !r.complete()) { return None; }
     // For ADTS or MP3 without a frame-count tag Symphonia *estimates* the
     // duration from bitrate and the file size, including a possible fragment.
     // It is not independent evidence. Ogg only publishes n_frames after EOS.
@@ -486,6 +614,55 @@ mod tests {
         let high = measure(&received(&wav(192_000, 192_000, quarter_rate)), 1.0, &cancel).unwrap();
         assert!(high.sample_peak_dbfs().is_some() && high.true_peak_dbtp().is_none());
         assert_eq!(high.limit_gain_db(10.0), 0.0);
+    }
+
+    fn compare_sources(data: &[u8], seconds: f64) -> bool {
+        let file = std::env::temp_dir().join(format!("enji-loudness-{}.part", rand::random::<u64>()));
+        fs::write(&file, data).unwrap();
+        let n = data.len() as u64;
+        let disk = Stream::watch(Some(n), seconds, Some(fs::File::open(&file).unwrap()));
+        let cancel = AtomicBool::new(false);
+        let memory = received(data);
+        assert!(content_key(&disk, &cancel).is_none());
+        assert!(measure(&disk, seconds, &cancel).is_none());
+        disk.publish(data, n);
+        disk.finish();
+        assert_eq!(content_key(&disk, &cancel), content_key(&memory, &cancel));
+        let expected = measure(&memory, seconds, &cancel);
+        assert_eq!(measure(&disk, seconds, &cancel), expected);
+        let disk_capacity = disk.inner.0.lock().unwrap().data.capacity();
+        assert_eq!(disk_capacity, 0);
+        println!("audio bytes={n}, memory Vec capacity={}, disk Vec capacity={disk_capacity}, measured={}",
+                 memory.complete_bytes().unwrap().capacity(), expected.is_some());
+        disk.cancel();
+        assert!(content_key(&disk, &cancel).is_none());
+        drop(disk);
+        fs::remove_file(file).unwrap();
+        expected.is_some()
+    }
+
+    #[test]
+    fn watch_file_analysis_matches_memory_and_rejects_corruption() {
+        let mut data = wav(48_000, 48_000, |n| (f64::from(n) * 0.2).sin() / 2.0);
+        assert!(compare_sources(&data, 1.0));
+        data.pop();
+        assert!(!compare_sources(&data, 1.0));
+        assert!(!compare_sources(b"ID3\x04\x00\x00\x7f\x7f\x7f\x7f", 1.0));
+    }
+
+    #[test]
+    #[ignore = "provide a directory of 30-second audio samples with ENJI_AUDIO_SAMPLES"]
+    fn watch_local_audio_measurement_comparison() {
+        let directory = std::path::PathBuf::from(std::env::var_os("ENJI_AUDIO_SAMPLES").unwrap());
+        for name in ["ref_44100.mp3","ref_44100.flac","ref_48000.flac","ref_96000.flac","ref_48000.m4a"] {
+            println!("{name}");
+            let mut data = fs::read(directory.join(name)).unwrap();
+            assert!(compare_sources(&data, 30.0));
+            if name.ends_with(".mp3") {
+                data.truncate(data.len()-1);
+                assert!(!compare_sources(&data, 30.0));
+            }
+        }
     }
 
     #[test]

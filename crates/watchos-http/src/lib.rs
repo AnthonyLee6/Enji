@@ -40,8 +40,42 @@ pub fn is_cancelled_error(err: &str) -> bool {
     err.contains("code -999")
 }
 
+// The URLSession delegate cannot wait for the decoder or filesystem. Stop
+// asking for bytes at the high watermark. Allow in-flight callbacks, but fail
+// explicitly on a runaway producer so the consumer can resume at its offset.
+#[derive(Default)]
+struct StreamBudget {
+    bytes: usize,
+    chunks: usize,
+    throttled: bool,
+    parked: bool,
+}
+
+impl StreamBudget {
+    fn push(&mut self, size: usize) -> bool {
+        if self.chunks >= 256 || size > 2 * 1024 * 1024 - self.bytes {
+            return false;
+        }
+        self.chunks += 1;
+        self.bytes += size;
+        self.throttled |= self.bytes >= 256 * 1024 || self.chunks >= 32;
+        true
+    }
+
+    fn drain(&mut self, size: usize) {
+        self.bytes -= size;
+        self.chunks -= 1;
+        if self.bytes <= 64 * 1024 && self.chunks <= 8 {
+            self.throttled = false;
+        }
+    }
+
+    fn paused(&self) -> bool { self.parked || self.throttled }
+}
+
 #[cfg(target_os = "watchos")]
 mod imp {
+    use super::StreamBudget;
     use super::{is_cancelled_error, is_transient_network_error};
     use block2::{DynBlock, RcBlock};
     use objc2::{
@@ -87,7 +121,24 @@ mod imp {
     struct StreamCancelGuard {
         session: Retained<NSURLSession>,
         task: Retained<NSURLSessionDataTask>,
+        budget: Arc<Mutex<StreamBudget>>,
         finished: bool,
+    }
+
+    // Serialize task state transitions with accounting. Prefetch parking
+    // and queue backpressure must never resume each other's suspension.
+    fn update_budget<T>(
+        budget: &Mutex<StreamBudget>,
+        task: &NSURLSessionDataTask,
+        change: impl FnOnce(&mut StreamBudget) -> T,
+    ) -> T {
+        let mut state = budget.lock().unwrap_or_else(|e| e.into_inner());
+        let was = state.paused();
+        let result = change(&mut state);
+        if was != state.paused() {
+            if was { task.resume(); } else { task.suspend(); }
+        }
+        result
     }
 
     impl Drop for StreamCancelGuard {
@@ -113,16 +164,23 @@ mod imp {
         /// Park a single in-flight prefetch after the first audio bytes.
         /// Dropping the response cancels it even if the task is suspended.
         pub fn suspend(&self) {
-            if !self.guard.finished { self.guard.task.suspend(); }
+            if !self.guard.finished {
+                update_budget(&self.guard.budget, &self.guard.task, |s| s.parked = true);
+            }
         }
 
         pub fn resume(&self) {
-            if !self.guard.finished { self.guard.task.resume(); }
+            if !self.guard.finished {
+                update_budget(&self.guard.budget, &self.guard.task, |s| s.parked = false);
+            }
         }
 
         pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
             match tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, self.rx.recv()).await {
-                Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+                Ok(Some(Ok(chunk))) => {
+                    update_budget(&self.guard.budget, &self.guard.task, |s| s.drain(chunk.len()));
+                    Ok(Some(chunk))
+                }
                 Ok(Some(Err(err))) => {
                     self.guard.finished = true;
                     Err(err)
@@ -439,6 +497,7 @@ mod imp {
     }
 
     struct StreamIvars {
+        budget: Arc<Mutex<StreamBudget>>,
         fallback_url: String,
         head_tx: Mutex<Option<oneshot::Sender<Result<ResponseHead, String>>>>,
         chunk_tx: Mutex<Option<mpsc::UnboundedSender<Result<Vec<u8>, String>>>>,
@@ -538,11 +597,18 @@ mod imp {
                 data: &NSData,
             ) {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    let bytes = nsdata_to_vec_safe(data);
-                    if bytes.is_empty() {
+                    let size = data.length();
+                    if size == 0 {
                         return;
                     }
                     let ivars = self.ivars();
+                    if !update_budget(&ivars.budget, data_task, |s| s.push(size)) {
+                        ivars.finish_with_error("网络接收缓冲已满（code -1005）".to_owned());
+                        data_task.cancel();
+                        session.invalidateAndCancel();
+                        return;
+                    }
+                    let bytes = nsdata_to_vec_safe(data);
                     let keep_going = {
                         let guard = ivars.chunk_tx.lock().unwrap_or_else(|e| e.into_inner());
                         match guard.as_ref() {
@@ -561,11 +627,13 @@ mod imp {
 
     impl StreamDelegate {
         fn new(
+            budget: Arc<Mutex<StreamBudget>>,
             fallback_url: String,
             head_tx: oneshot::Sender<Result<ResponseHead, String>>,
             chunk_tx: mpsc::UnboundedSender<Result<Vec<u8>, String>>,
         ) -> Retained<Self> {
             let this = Self::alloc().set_ivars(StreamIvars {
+                budget,
                 fallback_url,
                 head_tx: Mutex::new(Some(head_tx)),
                 chunk_tx: Mutex::new(Some(chunk_tx)),
@@ -593,7 +661,8 @@ mod imp {
 
         let (head_tx, head_rx) = oneshot::channel::<Result<ResponseHead, String>>();
         let (chunk_tx, chunk_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
-        let delegate = StreamDelegate::new(url.to_string(), head_tx, chunk_tx);
+        let budget = Arc::new(Mutex::new(StreamBudget::default()));
+        let delegate = StreamDelegate::new(budget.clone(), url.to_string(), head_tx, chunk_tx);
         let proto: &ProtocolObject<dyn NSURLSessionDelegate> = ProtocolObject::from_ref(&*delegate);
 
         let session = unsafe {
@@ -601,6 +670,7 @@ mod imp {
         };
         let task = session.dataTaskWithRequest(&req);
         let guard = StreamCancelGuard {
+            budget,
             session,
             task: task.clone(),
             finished: false,
@@ -666,6 +736,29 @@ pub use imp::{BufferedResponse, ResponseHead, StreamingResponse, send_buffered, 
 #[cfg(test)]
 mod tests {
     use super::{is_cancelled_error, is_transient_network_error};
+
+    #[test]
+    fn watch_stream_backpressure_and_prefetch_are_independent() {
+        let mut flow = super::StreamBudget::default();
+        for _ in 0..1000 {
+            for _ in 0..16 { assert!(flow.push(16 * 1024)); }
+            assert!(flow.paused());
+            flow.parked = true;
+            for _ in 0..12 { flow.drain(16 * 1024); }
+            assert!(flow.paused());
+            flow.parked = false;
+            assert!(!flow.paused());
+            for _ in 0..4 { flow.drain(16 * 1024); }
+        }
+        assert_eq!((flow.bytes, flow.chunks), (0, 0));
+        assert!(flow.push(2 * 1024 * 1024));
+        assert!(!flow.push(1));
+        flow.drain(2 * 1024 * 1024);
+        assert!(!flow.push(usize::MAX));
+        for _ in 0..256 { assert!(flow.push(1)); }
+        assert!(!flow.push(1));
+        assert!(flow.paused());
+    }
 
     #[test]
     fn classifies_watchos_network_switch_errors_correctly() {

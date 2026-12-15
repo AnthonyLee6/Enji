@@ -338,7 +338,6 @@ impl Worker {
             return;
         }
         let http = self.http.clone();
-        let analyze = self.shared.read(|s| s.loudness_enabled);
         self.watch.active = Some(tokio::spawn(async move {
             let lead = pending
                 .as_ref()
@@ -358,7 +357,7 @@ impl Worker {
                 }
             };
             match result {
-                Ok(prepared) => play_stream(&http, &jobs, token, &song, prepared, analyze).await,
+                Ok(prepared) => play_stream(&http, &jobs, token, &song, prepared).await,
                 Err(message) => {
                     if transient(&message) {
                         let _ = jobs.send(Job::WatchRate {
@@ -615,7 +614,6 @@ async fn play_stream(
     token: u64,
     song: &Song,
     prepared: Prepared,
-    analyze: bool,
 ) {
     let resumed = Instant::now();
     let input_gaps = crate::watch_health::HEALTH.input_gaps();
@@ -645,11 +643,7 @@ async fn play_stream(
         .as_ref()
         .filter(|_| !track.preview)
         .and_then(|actual| audio_cache::begin_stream_cache(song.id, actual));
-    let file = if analyze {
-        None
-    } else {
-        sink.as_ref().and_then(audio_cache::StreamSink::reader)
-    };
+    let file = sink.as_ref().and_then(audio_cache::StreamSink::reader);
     let stream = Stream::watch(total, song.seconds, file);
     stream.cache_chunk(&prefix, sink.as_mut());
     let format = match &track.cache_quality {
@@ -709,13 +703,22 @@ async fn play_stream(
             }
             _ => {
                 drop(response);
+                if stream.cancelled() {
+                    return;
+                }
                 let mut restored = None;
                 if let Some(size) = total.filter(|n| offset < *n) {
                     while attempts < 2 && restored.is_none() && !stream.cancelled() {
                         attempts += 1;
                         sleep(Duration::from_millis(400 * attempts)).await;
+                        if stream.cancelled() {
+                            return;
+                        }
                         restored = resume(http, &track.url, size, offset, tag.as_deref()).await;
                     }
+                }
+                if stream.cancelled() {
+                    return;
                 }
                 let Some(next) = restored else {
                     stream.fail();
@@ -854,7 +857,6 @@ mod tests {
                 total,
                 prefix,
             },
-            false,
         )
         .await;
         let mut ready = false;
@@ -901,5 +903,108 @@ mod tests {
         ] {
             assert!(!valid_range(range, 3, 10));
         }
+    }
+
+    #[tokio::test]
+    async fn watch_cancel_stops_download_without_resuming_or_completing() {
+        let http = Client::builder().no_proxy().build().unwrap();
+        let (url, mock) = server(vec![
+            "200 OK\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: 10\r\n\r\nabc",
+        ]);
+        let mut response = http.get(&url).send().await.unwrap();
+        let total = response.content_length();
+        let prefix = response.chunk().await.unwrap().unwrap().to_vec();
+        let track = TrackAddress {
+            url,
+            preview: false,
+            format: String::new(),
+            key: None,
+            cache_quality: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = tokio::spawn(async move {
+            play_stream(
+                &http,
+                &tx,
+                4,
+                &song(13, 0),
+                Prepared {
+                    tier: Quality::Exhigh,
+                    fetching: Duration::ZERO,
+                    track,
+                    response,
+                    total,
+                    prefix,
+                },
+            )
+            .await;
+        });
+        let stream = loop {
+            match timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap() {
+                Job::Ready { token: 4, stream, .. } => break stream,
+                _ => {}
+            }
+        };
+        stream.cancel();
+        timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+        assert!(!stream.is_complete());
+        assert!(stream.cancelled());
+        while let Ok(other) = rx.try_recv() {
+            assert!(
+                !matches!(other, Job::SourceComplete { .. } | Job::SourceIncomplete { .. }),
+                "cancelled stream must not emit completion or error"
+            );
+        }
+        assert_eq!(mock.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_unrecoverable_disconnect_marks_stream_failed_and_incomplete() {
+        let http = Client::builder().no_proxy().build().unwrap();
+        let (url, mock) = server(vec![
+            "200 OK\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: 10\r\n\r\nabc",
+            "503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "200 OK\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: 10\r\n\r\nabcdefghij",
+        ]);
+        let mut response = http.get(&url).send().await.unwrap();
+        let total = response.content_length();
+        let prefix = response.chunk().await.unwrap().unwrap().to_vec();
+        let track = TrackAddress {
+            url,
+            preview: false,
+            format: String::new(),
+            key: None,
+            cache_quality: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        play_stream(
+            &http,
+            &tx,
+            5,
+            &song(14, 0),
+            Prepared {
+                tier: Quality::Exhigh,
+                fetching: Duration::ZERO,
+                track,
+                response,
+                total,
+                prefix,
+            },
+        )
+        .await;
+        let mut ready_stream = None;
+        let mut incomplete = false;
+        while let Ok(job) = rx.try_recv() {
+            match job {
+                Job::Ready { token: 5, stream, .. } => ready_stream = Some(stream),
+                Job::SourceIncomplete { token: 5 } => incomplete = true,
+                Job::SourceComplete { .. } => panic!("incomplete transfer must not complete"),
+                _ => {}
+            }
+        }
+        let stream = ready_stream.unwrap();
+        assert!(incomplete);
+        assert!(stream.failed() && !stream.is_complete());
+        assert_eq!(mock.join().unwrap().len(), 3);
     }
 }
