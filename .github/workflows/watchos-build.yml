@@ -140,6 +140,9 @@ jobs:
           cat >> .cargo/config.toml <<'TOML'
           [profile.release]
           opt-level = "s"
+          # PCM interleaving and generic resampling are compiled in enji-core.
+          [profile.release.package.enji-core]
+          opt-level = 3
           [profile.release.package.rodio]
           opt-level = 3
           [profile.release.package.symphonia-core]
