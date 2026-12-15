@@ -25,6 +25,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test calendar scheduling and check the watchOS view
+        run: |
+          set -euo pipefail
+          view=modules/enji/ui/src/renewal.swiftui.swift
+          xcrun swiftc -swift-version 6 -parse-as-library -D ENJI_RENEWAL_TEST "$view" shell/watch/RenewalTests.swift -o "$RUNNER_TEMP/renewal-tests"
+          "$RUNNER_TEMP/renewal-tests"
+          xcrun --sdk watchos swiftc -swift-version 6 -typecheck -target arm64-apple-watchos11.0 -sdk "$(xcrun --sdk watchos --show-sdk-path)" "$view" shell/watch/RenewalTests.swift
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: watchos-urlsession-device
@@ -125,9 +133,31 @@ jobs:
       - name: Package watchOS IPA
         env:
           BERN_WATCHOS_DEVICE_ONLY: "1"
-        run: bern package --target watchos
+        run: |
+          # Bern generates a separate Cargo workspace. Scope these overrides
+          # to this job, retaining speed optimization for audio decoding.
+          mkdir -p .cargo
+          cat >> .cargo/config.toml <<'TOML'
+          [profile.release]
+          opt-level = "s"
+          [profile.release.package.rodio]
+          opt-level = 3
+          [profile.release.package.symphonia-core]
+          opt-level = 3
+          [profile.release.package.symphonia-bundle-mp3]
+          opt-level = 3
+          [profile.release.package.symphonia-bundle-flac]
+          opt-level = 3
+          [profile.release.package.symphonia-codec-aac]
+          opt-level = 3
+          [profile.release.package.symphonia-codec-alac]
+          opt-level = 3
+          [profile.release.package.symphonia-codec-vorbis]
+          opt-level = 3
+          TOML
+          bern package --target watchos
 
-      - name: Inject ATS into Watch Info.plist
+      - name: Set calendar purpose and transport settings
         shell: bash
         run: |
           set -euo pipefail
@@ -139,8 +169,15 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$watch_plist" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$watch_plist" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$watch_plist"
+          plutil -insert NSCalendarsFullAccessUsageDescription -string "在系统日历添加 Enji 续签提醒，并在提前续签时更新原提醒，避免重复。" "$watch_plist"
           echo "=== Patched Watch Info.plist ==="
           plutil -p "$watch_plist"
+          python3 - "$work/Payload/Enji.app/Watch/Enji.app" <<'PY'
+          from pathlib import Path
+          import sys
+          app = Path(sys.argv[1])
+          print("Watch files before re-signing (bytes):", sum(p.stat().st_size for p in app.rglob("*") if p.is_file()))
+          PY
           rm -f "$ipa"
           (cd "$work" && zip -qry "$OLDPWD/$ipa" Payload)
           rm -rf "$work"

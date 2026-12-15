@@ -80,7 +80,7 @@ impl ApiClient {
         let init_url = format!("https://ymusic.nos-hz.163yun.com/{}?uploads", object_key);
 
         let init_res = self
-            .client
+            .direct_client()
             .post(&init_url)
             .header("x-nos-token", &token)
             .header("X-Nos-Meta-Content-Type", mimetype)
@@ -118,7 +118,7 @@ impl ApiClient {
             );
 
             let part_res = self
-                .client
+                .direct_client()
                 .put(&part_url)
                 .header("x-nos-token", &token)
                 .header("Content-Type", mimetype)
@@ -151,7 +151,7 @@ impl ApiClient {
             object_key, upload_id
         );
 
-        self.client
+        self.direct_client()
             .post(&complete_url)
             .header("Content-Type", "text/plain;charset=UTF-8")
             .header("X-Nos-Meta-Content-Type", mimetype)

@@ -51,6 +51,7 @@ pub struct MainDraft {
     /// presentation bindings must not be shared.
     pub bar_queue_open: bool,
     pub now_queue_open: bool,
+    pub renewal_retry: bool,
     /// The lyric size and alignment popover in the full-screen player.
     pub lyric_display_open: bool,
     /// The lyric line the lyrics stand at.
@@ -5789,6 +5790,18 @@ pub fn watch_quality_option(app: enji::Client, quality: Quality) -> impl View {
 }
 
 #[component]
+pub fn watch_renewal(status: bool, #[session] draft: MainDraft) -> impl View {
+    ui! {
+        NativeView(id: renewal_calendar, label: tr! { "zh-Hans" => "续签提醒", "en" => "Renewal reminder" }, swiftui: "renewal.swiftui.swift") {
+            NativeValue(name: status, value: status)
+            NativeValue(name: retry_tick, value: draft.renewal_retry)
+            NativeAction(id: retry, label: tr! { "zh-Hans" => "重试续签提醒", "en" => "Retry renewal reminder" }) => draft.renewal_retry.set(!draft.renewal_retry)
+            Fallback { Spacer }
+        }
+    }
+}
+
+#[component]
 pub fn watch_settings_list(app: enji::Client) -> impl View {
     ui! {
         // No heading of our own: the page title already sits at the top,
@@ -5827,6 +5840,7 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 Button(id: clear_cache, label: tr! { "zh-Hans" => "清理缓存", "en" => "Clear Cache" }, icon: "trash", shape: capsule, height: 44, width: fill) => app.clear_cache()
             }
             Column(gap: 5, align: leading) {
+                watch_renewal(status: true)
                 Button(id: playback_health, label: tr! { "zh-Hans" => "播放诊断", "en" => "Playback Check" }, icon: "waveform.path.ecg", shape: capsule, height: 44, width: fill) => app.show_playback_health()
                 if app.playback_health != "" {
                     Text(content: app.playback_health, font_size: 13, emphasis: secondary, lines: 7)

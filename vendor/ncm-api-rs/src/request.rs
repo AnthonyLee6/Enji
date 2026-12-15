@@ -96,7 +96,9 @@ pub struct ApiResponse {
 /// API 客户端
 #[derive(Debug, Clone)]
 pub struct ApiClient {
-    pub(crate) client: reqwest::Client,
+    // watchOS uses URLSession for all app requests. Constructing a separate
+    // TLS client here would keep its connector and root store in the binary.
+    client: std::sync::OnceLock<reqwest::Client>,
     cookie: Option<String>,
     anonymous_token: Option<String>,
     /// 自定义设备 ID，None 则使用全局默认值
@@ -106,9 +108,10 @@ pub struct ApiClient {
 impl ApiClient {
     /// 创建新的 API 客户端
     pub fn new(cookie: Option<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .build()
-            .expect("Failed to create HTTP client");
+        #[cfg(target_os = "watchos")]
+        let client = std::sync::OnceLock::new();
+        #[cfg(not(target_os = "watchos"))]
+        let client = std::sync::OnceLock::from(reqwest::Client::new());
 
         Self {
             client,
@@ -116,6 +119,11 @@ impl ApiClient {
             anonymous_token: None,
             device_id: None,
         }
+    }
+
+    // Only direct (non-URLSession) endpoints need this connection pool.
+    pub(crate) fn direct_client(&self) -> &reqwest::Client {
+        self.client.get_or_init(reqwest::Client::new)
     }
 
     /// 创建带代理的 API 客户端
@@ -128,7 +136,7 @@ impl ApiClient {
             .map_err(NcmError::Http)?;
 
         Ok(Self {
-            client,
+            client: std::sync::OnceLock::from(client),
             cookie,
             anonymous_token: None,
             device_id: None,
@@ -477,7 +485,7 @@ impl ApiClient {
                     .send()
                     .await?
             } else {
-                self.client
+                self.direct_client()
                     .post(&url)
                     .headers(headers)
                     .body(body)

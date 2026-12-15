@@ -65,8 +65,6 @@ pub enum Job {
     AudioChanged,
     #[cfg(target_os = "watchos")]
     WatchRemote(bern::now_playing::Command),
-    #[cfg(target_os = "watchos")]
-    WatchHoldExpired { token: u64, since: Instant },
     #[cfg(any(target_os = "watchos", test))]
     WatchRate { token: u64, bytes_per_sec: u64 },
     AutoQuality,
@@ -1770,8 +1768,26 @@ pub async fn run(
     // often enough for a pulse to land on the beat.
     let mut quick = tokio::time::interval(Duration::from_millis(25));
     let mut words = tokio::time::interval(Duration::from_millis(40));
+    #[cfg(target_os = "watchos")]
+    words.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        #[cfg(target_os = "watchos")]
+        let hold = watch_stream::hold_timeout(worker.watch.held_since);
+        #[cfg(not(target_os = "watchos"))]
+        let hold = std::future::pending::<()>();
+        #[cfg(target_os = "watchos")]
+        let animate = worker.watch_clock && !worker.paused;
+        #[cfg(not(target_os = "watchos"))]
+        let animate = true;
         tokio::select! {
+            _ = hold => {
+                #[cfg(target_os = "watchos")]
+                if worker.watch.held_since.take().is_some() && worker.paused
+                    && worker.stream.as_ref().is_some_and(|s| !s.is_complete())
+                {
+                    worker.stop_loading();
+                }
+            },
             job = receive.recv() => match job {
                 Some(job) => worker.handle(job),
                 None => break,
@@ -1780,7 +1796,7 @@ pub async fn run(
                 || (!worker.paused && !worker.queue.is_empty())
                 || worker.output_pending.is_some() || worker.room.is_some() => worker.tick(),
             _ = quick.tick(), if !worker.plugins.is_empty() => worker.plugin_tick(),
-            _ = words.tick(), if worker.lines.iter().any(|line| !line.words.is_empty()) => worker.word_tick(),
+            _ = words.tick(), if animate && worker.lines.iter().any(|line| !line.words.is_empty()) => worker.word_tick(),
         }
     }
 }
@@ -1819,14 +1835,6 @@ impl Worker {
         match job {
             #[cfg(target_os = "watchos")]
             Job::AudioChanged => self.tick(),
-            #[cfg(target_os = "watchos")]
-            Job::WatchHoldExpired { token, since } => {
-                if token == self.token && self.paused && self.watch.held_since == Some(since)
-                    && self.stream.as_ref().is_some_and(|s| !s.is_complete())
-                {
-                    self.stop_loading();
-                }
-            }
             #[cfg(target_os = "watchos")]
             Job::WatchRemote(command) => {
                 use bern::now_playing::Command;
@@ -3576,6 +3584,8 @@ impl Worker {
                 }
             }
             Job::SourceComplete { token, stream } => {
+                #[cfg(target_os = "watchos")]
+                if token == self.token { self.watch.held_since = None; }
                 if token == self.token && self.shared.read(|s| s.loudness_enabled) {
                     let seconds = self.shared.read(|s| s.current.as_ref().map_or(0.0, |song| song.seconds));
                     self.normalization.analyze(token, stream, seconds, &self.jobs);

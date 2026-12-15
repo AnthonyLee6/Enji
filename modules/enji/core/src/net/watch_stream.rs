@@ -25,6 +25,16 @@ const OPEN: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(3);
 
+// Owned by the worker select loop. On resume, completion or track change
+// the wait is dropped instead of leaving a detached task to wake the watch.
+pub(super) async fn hold_timeout(since: Option<Instant>) {
+    if let Some(start) = since {
+        tokio::time::sleep_until((start + Duration::from_secs(30)).into()).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 struct Prepared {
     track: TrackAddress,
     tier: Quality,
@@ -106,18 +116,7 @@ impl Worker {
     #[cfg(target_os = "watchos")]
     pub(super) fn hold_current(&mut self, position: f64) {
         self.watch.cancel_next();
-        let since = Instant::now();
-        self.watch.held_since = Some(since);
-        // Keep a short interruption from restarting a transfer. A prolonged
-        // pause on a slow link must not keep the radio busy indefinitely.
-        if self.stream.as_ref().is_some_and(|s| !s.is_complete()) {
-            let jobs = self.jobs.clone();
-            let token = self.token;
-            tokio::spawn(async move {
-                sleep(Duration::from_secs(30)).await;
-                let _ = jobs.send(Job::WatchHoldExpired { token, since });
-            });
-        }
+        self.watch.held_since = self.stream.as_ref().filter(|s| !s.is_complete()).map(|_| Instant::now());
         self.paused = true;
         self.output_pending = None;
         self.position = position;
@@ -738,6 +737,16 @@ mod tests {
 
     fn song(id: i64, index: usize) -> Song {
         enji_kit::convert::song_from_json(&serde_json::json!({"id": id}), index)
+    }
+
+    #[tokio::test]
+    async fn watch_pause_deadline_does_not_restart_and_clears_on_resume() {
+        let budget = Duration::from_millis(30);
+        let now = Instant::now();
+        assert!(timeout(budget, hold_timeout(Some(now))).await.is_err());
+        assert!(timeout(budget, hold_timeout(None)).await.is_err());
+        let expired = now - Duration::from_secs(31);
+        timeout(budget, hold_timeout(Some(expired))).await.unwrap();
     }
 
     #[tokio::test]

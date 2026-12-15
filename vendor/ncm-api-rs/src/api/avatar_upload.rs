@@ -54,7 +54,7 @@ impl ApiClient {
             object_key
         );
 
-        self.client
+        self.direct_client()
             .post(&upload_url)
             .header("x-nos-token", token)
             .header("Content-Type", &img_mimetype)

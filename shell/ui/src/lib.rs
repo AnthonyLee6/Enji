@@ -615,6 +615,7 @@ pub fn watch_shell(
 ) -> impl View {
     ui! {
         Stack {
+            watch_renewal(status: false)
             Tabs(id: watch_tabs, selection: nav.page, fallback: Page::Library) {
                 Tab(value: Page::Library, label: tr! { "zh-Hans" => "歌单", "en" => "Playlists" }, icon: "music.note.list") {
                     page_view(app: app, page: Page::Library)

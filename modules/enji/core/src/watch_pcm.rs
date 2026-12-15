@@ -11,10 +11,11 @@ use std::{
 pub(crate) const RATE: u32 = 48_000;
 type Stereo = [f32; 2];
 const BLOCK: usize = RATE as usize / 50; // 20 ms
-const STEADY: usize = 45 * BLOCK; // 900 ms, including room for a delayed scene notification
+const STEADY: usize = 55 * BLOCK; // 1.1 s in the existing ring, 600 ms left after a normal sleep
 const CAPACITY: usize = 72 * BLOCK; // 1.44 s during a transition, 540 KiB total
 const PREROLL: usize = 3 * BLOCK; // no extra startup latency
-const REFILL_AFTER: Duration = Duration::from_millis(300);
+const REFILL_AFTER: Duration = Duration::from_millis(500);
+const TRANSITION_REFILL: Duration = Duration::from_millis(300);
 
 type Input = Box<dyn Iterator<Item = f32> + Send>;
 
@@ -131,18 +132,19 @@ impl Pcm {
                         continue;
                     }
                     let free = state.writer.slots();
-                    if !state.seeking
-                        && (free < BLOCK
-                            || (free < CAPACITY - STEADY + BLOCK && !HEALTH.changing_scene()))
-                    {
-                        // Refill in bursts. Leave extra space for a transition.
-                        // Pause, seek and close always interrupt the sleep.
-                        state = worker
-                            .changed
-                            .wait_timeout(state, REFILL_AFTER)
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
-                        continue;
+                    if !state.seeking && free < CAPACITY - STEADY + BLOCK {
+                        // A scene notification still wakes the decoder immediately.
+                        // Keep the shorter sleep and full reserve during the transition.
+                        let transition = HEALTH.changing_scene();
+                        if !transition || free < BLOCK {
+                            let delay = if transition { TRANSITION_REFILL } else { REFILL_AFTER };
+                            state = worker
+                                .changed
+                                .wait_timeout(state, delay)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                            continue;
+                        }
                     }
                     let epoch = state.epoch;
                     drop(state);
