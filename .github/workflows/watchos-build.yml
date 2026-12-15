@@ -157,7 +157,7 @@ jobs:
           TOML
           bern package --target watchos
 
-      - name: Set calendar purpose and transport settings
+      - name: Set watch transport settings
         shell: bash
         run: |
           set -euo pipefail
@@ -169,7 +169,6 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$watch_plist" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$watch_plist" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsArbitraryLoads true" "$watch_plist"
-          plutil -insert NSCalendarsFullAccessUsageDescription -string "在系统日历添加 Enji 续签提醒，并在提前续签时更新原提醒，避免重复。" "$watch_plist"
           echo "=== Patched Watch Info.plist ==="
           plutil -p "$watch_plist"
           python3 - "$work/Payload/Enji.app/Watch/Enji.app" <<'PY'

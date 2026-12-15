@@ -43,111 +43,123 @@ struct RenewalPlan {
 #if !ENJI_RENEWAL_TEST
 import SwiftUI
 #if os(watchOS)
-import EventKit
-import Observation
+@preconcurrency import UserNotifications
+@preconcurrency import WatchConnectivity
 
-@MainActor @Observable
-private final class RenewalCalendar {
+// EventKit cannot save events on watchOS. Schedule a local alert even
+// without a companion. Only a confirmed calendar save replaces the alert.
+@MainActor
+private final class RenewalCalendar: NSObject, ObservableObject, WCSessionDelegate {
     static let shared = RenewalCalendar()
-    private static let title = "Enji 即将过期，请用电脑续签"
-    private static let instructions = "请在电脑桌面双击「Enji 手表续签」，完成后在手表上打开一次 Enji，安排下次提醒。"
     private let defaults = UserDefaults.standard
-    private let plan: RenewalPlan
-    private var requestStore: EKEventStore?
+    private let center = UNUserNotificationCenter.current()
+    private let identifier = "enji.renewal"
     private var pending = false
     private var attempted = false
-    private(set) var message = "正在检查续签提醒"
-    private(set) var canRetry = false
+    private var requested: Int = 0
+    @Published private(set) var message = "正在检查续签提醒"
+    @Published private(set) var canRetry = false
 
-    private init() {
+    private lazy var plan: RenewalPlan = {
         let bundle = Bundle.main
         let profile = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
         let expiry = profile.flatMap { try? Data(contentsOf: $0) }.flatMap { RenewalPlan.expiration(in: $0) }
         let folder = bundle.bundleURL.deletingLastPathComponent().lastPathComponent
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        plan = RenewalPlan(now: Date(), expiry: expiry, installation: "\(folder)-\(build)",
+        return RenewalPlan(now: Date(), expiry: expiry, installation: "\(folder)-\(build)",
                            defaults: .standard, calendar: .current)
-        if plan.scheduled, let date = defaults.object(forKey: "renewal.date") as? Date {
-            showSaved(date)
+    }()
+
+    private func showSaved(calendar: Bool) {
+        canRetry = false
+        let date = Date(timeIntervalSince1970: Double(requested))
+        let time = date.formatted(date: .abbreviated, time: .shortened)
+        let source = calendar ? "日历" : "手表通知"
+        message = date > Date() ? "续签提醒 · \(source)\n\(time)" : "续签提醒时间已到\n请在电脑上续签"
+    }
+
+    private func acknowledge(_ date: Int) {
+        guard date == requested, date > 0 else { return }
+        defaults.set(date, forKey: "renewal.calendar")
+        defaults.set(plan.cycle, forKey: "renewal.saved")
+        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        showSaved(calendar: true)
+    }
+
+    private func sync() {
+        let session = WCSession.default
+        guard requested > 0, session.activationState == .activated else { return }
+        if let date = session.receivedApplicationContext["enjiRenewalSaved"] as? Int, date == requested {
+            acknowledge(date)
+        } else if session.isCompanionAppInstalled,
+                  session.applicationContext["enjiRenewal"] as? Int != requested {
+            // Only the reminder time crosses devices. No polling or retries on a timer.
+            try? session.updateApplicationContext(["enjiRenewal": requested])
         }
     }
 
-    private func showSaved(_ date: Date) {
-        canRetry = false
-        let time = date.formatted(date: .abbreviated, time: .shortened)
-        message = date > Date() ? "续签提醒已写入日历\n\(time)" : "续签提醒时间已到\n请在电脑上续签"
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {
+        if state == .activated { Task { @MainActor in self.sync() } }
     }
 
-    private func failed(_ reason: String) {
-        pending = false
-        message = reason
-        canRetry = true
+    nonisolated func session(_ session: WCSession, didReceiveApplicationContext context: [String: Any]) {
+        guard let date = context["enjiRenewalSaved"] as? Int else { return }
+        Task { @MainActor in self.acknowledge(date) }
     }
 
     func schedule(retry: Bool = false) {
-        guard !pending, !plan.scheduled, !attempted || retry else { return }
-        guard defaults.string(forKey: "renewal.saved") != plan.cycle else { return }
+        guard !pending, !attempted || retry else { return }
         attempted = true
-        pending = true
         canRetry = false
-        guard Bundle.main.object(forInfoDictionaryKey: "NSCalendarsFullAccessUsageDescription") != nil else {
-            return failed("安装包缺少日历权限说明")
+        let saved = plan.scheduled || defaults.string(forKey: "renewal.saved") == plan.cycle
+        if saved {
+            requested = defaults.integer(forKey: "renewal.date")
+        } else {
+            requested = Int(plan.reminderDate(now: Date()).timeIntervalSince1970)
+            defaults.set(requested, forKey: "renewal.date")
         }
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess:
-            save()
-        case .notDetermined, .writeOnly:
-            let store = EKEventStore()
-            requestStore = store
-            store.requestFullAccessToEvents { [self] granted, _ in
-                Task { @MainActor [self] in
-                    self.requestStore = nil
-                    if granted && EKEventStore.authorizationStatus(for: .event) == .fullAccess {
-                        self.save()
-                    } else {
-                        self.failed("请在系统设置中允许 Enji 完全访问日历，再点重试")
+        let calendarSaved = defaults.integer(forKey: "renewal.calendar") == requested
+        if saved { showSaved(calendar: calendarSaved) }
+        if calendarSaved || requested <= Int(Date().timeIntervalSince1970) { return }
+        if WCSession.isSupported() {
+            let session = WCSession.default
+            if session.activationState == .activated { sync() }
+            else { session.delegate = self; session.activate() }
+        }
+        guard !saved else { return }
+        pending = true
+        Task { @MainActor in
+            defer { pending = false }
+            do {
+                guard try await center.requestAuthorization(options: [.alert, .sound]) else {
+                    if defaults.integer(forKey: "renewal.calendar") != requested {
+                        message = "请在系统设置中允许 Enji 通知，再点重试"
+                        canRetry = true
                     }
+                    return
+                }
+                if defaults.integer(forKey: "renewal.calendar") == requested { return }
+                let content = UNMutableNotificationContent()
+                content.title = "Enji 即将过期，请用电脑续签"
+                content.body = "双击电脑桌面「Enji 手表续签」，完成后在手表打开一次 Enji。"
+                content.sound = .default
+                let date = Date(timeIntervalSince1970: Double(requested))
+                let trigger = UNTimeIntervalNotificationTrigger(
+                    timeInterval: max(1, date.timeIntervalSinceNow), repeats: false
+                )
+                try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+                if defaults.integer(forKey: "renewal.calendar") == requested {
+                    acknowledge(requested)
+                } else {
+                    defaults.set(plan.cycle, forKey: "renewal.saved")
+                    showSaved(calendar: false)
+                }
+            } catch {
+                if defaults.integer(forKey: "renewal.calendar") != requested {
+                    message = "未能安排续签通知，请重试"
+                    canRetry = true
                 }
             }
-        default:
-            failed("请在系统设置中允许 Enji 完全访问日历，再点重试")
-        }
-    }
-
-    private func save() {
-        let store = EKEventStore()
-        let now = Date()
-        let date = plan.reminderDate(now: now)
-        let event: EKEvent
-        // Only move our own still-pending reminder after an early renewal.
-        // Never search the user's calendar or edit a renamed or recurring event.
-        if let id = defaults.string(forKey: "renewal.event"),
-           let previous = store.event(withIdentifier: id),
-           previous.title == Self.title, previous.notes == Self.instructions,
-           !previous.hasRecurrenceRules, previous.startDate > now,
-           previous.calendar.allowsContentModifications {
-            event = previous
-        } else {
-            guard let calendar = store.defaultCalendarForNewEvents, calendar.allowsContentModifications else {
-                return failed("没有可写的默认日历，请检查日历同步后重试")
-            }
-            event = EKEvent(eventStore: store)
-            event.calendar = calendar
-            event.title = Self.title
-            event.notes = Self.instructions
-        }
-        event.startDate = date
-        event.endDate = date.addingTimeInterval(600)
-        event.alarms = [EKAlarm(relativeOffset: 0)]
-        do {
-            try store.save(event, span: .thisEvent, commit: true)
-            defaults.set(event.eventIdentifier, forKey: "renewal.event")
-            defaults.set(date, forKey: "renewal.date")
-            defaults.set(plan.cycle, forKey: "renewal.saved")
-            pending = false
-            showSaved(date)
-        } catch {
-            failed("未能写入续签提醒，请检查日历后重试")
         }
     }
 }
@@ -159,10 +171,10 @@ struct RenewalCalendarNativeView: View {
     let theme: BernNativeTheme
     #if os(watchOS)
     @Environment(\.scenePhase) private var phase
+    @ObservedObject private var calendar = RenewalCalendar.shared
 
     var body: some View {
         if props.status {
-            let calendar = RenewalCalendar.shared
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: calendar.message).font(.caption).fixedSize(horizontal: false, vertical: true)
                 if calendar.canRetry {
@@ -173,10 +185,10 @@ struct RenewalCalendarNativeView: View {
             Color.clear.frame(width: 0, height: 0)
                 .allowsHitTesting(false).accessibilityHidden(true)
                 .onChange(of: phase, initial: true) { _, phase in
-                    if phase == .active { RenewalCalendar.shared.schedule() }
+                    if phase == .active { calendar.schedule() }
                 }
                 .onChange(of: props.retryTick) { _, _ in
-                    if phase == .active { RenewalCalendar.shared.schedule(retry: true) }
+                    if phase == .active { calendar.schedule(retry: true) }
                 }
         }
     }
