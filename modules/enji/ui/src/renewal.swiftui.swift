@@ -18,16 +18,35 @@ struct RenewalPlan {
         return fields["ExpirationDate"] as? Date
     }
 
+    /// Pick an afternoon slot (14:00, 15:00 or 16:00 local time) strictly within
+    /// the last 24 hours before expiry, leaving at least 2 hours of runway.
+    static func afternoonWithin24h(before expiry: Date, calendar: Calendar) -> Date {
+        let windowStart = expiry.addingTimeInterval(-86400)
+        let latestSafe = expiry.addingTimeInterval(-7200)
+        let expiryDay = calendar.startOfDay(for: expiry)
+        let prevDay = calendar.date(byAdding: .day, value: -1, to: expiryDay) ?? expiryDay.addingTimeInterval(-86400)
+        for (day, hour) in [(expiryDay, 14), (prevDay, 14), (prevDay, 15), (prevDay, 16)] {
+            if let candidate = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day),
+               candidate >= windowStart && candidate <= latestSafe {
+                return candidate
+            }
+        }
+        return max(windowStart, latestSafe)
+    }
+
     init(now: Date, expiry: Date?, installation: String, defaults: UserDefaults, calendar: Calendar) {
-        let key = expiry.map { "expiry-\(Int($0.timeIntervalSince1970))" } ?? installation
+        let key = expiry.map { "v2-expiry-\(Int($0.timeIntervalSince1970))" } ?? "v2-\(installation)"
         cycle = key
         if defaults.string(forKey: "renewal.cycle") == key,
            let saved = defaults.object(forKey: "renewal.target") as? Date {
             target = saved
         } else {
-            let fifthDay = calendar.date(byAdding: .day, value: 5, to: now) ?? now.addingTimeInterval(432000)
-            // A delayed first launch must not schedule the alert after expiry.
-            target = expiry.map { min(fifthDay, $0.addingTimeInterval(-86400)) } ?? fifthDay
+            if let expiry {
+                target = RenewalPlan.afternoonWithin24h(before: expiry, calendar: calendar)
+            } else {
+                let sixthDay = calendar.date(byAdding: .day, value: 6, to: now) ?? now.addingTimeInterval(518400)
+                target = calendar.date(bySettingHour: 14, minute: 0, second: 0, of: sixthDay) ?? sixthDay
+            }
             defaults.set(target, forKey: "renewal.target")
             defaults.set(key, forKey: "renewal.cycle")
         }

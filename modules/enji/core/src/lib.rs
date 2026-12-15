@@ -6,14 +6,18 @@ mod audio;
 mod audio_cache;
 mod beats;
 mod covers;
+#[cfg_attr(target_os = "watchos", path = "downloads_watch.rs")]
 mod downloads;
 mod http;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod k20;
 mod listens;
+#[cfg_attr(target_os = "watchos", path = "local_watch.rs")]
 mod local;
+#[cfg_attr(target_os = "watchos", path = "lyrics_watch.rs")]
 mod lyrics;
 mod net;
+#[cfg_attr(target_os = "watchos", path = "plugins_watch.rs")]
 mod plugins;
 mod resume;
 mod shuffle;

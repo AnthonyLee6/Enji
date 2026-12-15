@@ -14,20 +14,22 @@ ncm-api-rs.workspace = true
 tokio.workspace = true
 enji-kit.workspace = true
 serde_json.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "isomp4", "mp3", "flac", "vorbis", "ogg", "wav", "pcm", "alac", "aiff"] }
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-wav", "symphonia-alac", "symphonia-aiff"] }
 qrcode = { version = "0.14", default-features = false }
 png = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
+sha1 = "0.11.0"
+rand = "0.8"
+
+[target.'cfg(not(target_os = "watchos"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 lofty = "0.25.5"
 ebur128 = "0.1.11"
 encoding_rs = "0.8"
-sha1 = "0.11.0"
-# Plugins: their packages.
+# Plugins and Japanese lyric lexicon: unused on watchOS.
 zip = { version = "2", default-features = false, features = ["deflate"] }
-rand = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 # File ID and change time from the actual handle; std's Windows accessors are unstable.
@@ -67,6 +69,7 @@ libc = "0.2"
 # Apple Watch has no AudioToolbox; AVAudioEngine pulls samples from rodio's mixer.
 # watchOS blocks BSD sockets on physical hardware (TN3135); route HTTP via NSURLSession.
 [target.'cfg(target_os = "watchos")'.dependencies]
+reqwest = { version = "0.12", default-features = false }
 rtrb = "0.4.1"
 block2 = "0.6"
 dispatch2 = "0.3"

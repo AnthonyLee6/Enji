@@ -134,12 +134,25 @@ jobs:
         env:
           BERN_WATCHOS_DEVICE_ONLY: "1"
         run: |
+          # Watch only exposes playlists, now playing and settings; drop unused
+          # optional modules in this CI workspace without altering desktop builds.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Bern.toml")
+          text = p.read_text()
+          for mod in ("modules/recommend", "modules/charts", "modules/search"):
+              block = f'\n[[modules]]\npath = "{mod}"\n'
+              assert block in text, f"missing {mod} in Bern.toml"
+              text = text.replace(block, "")
+          p.write_text(text)
+          PY
           # Bern generates a separate Cargo workspace. Scope these overrides
           # to this job, retaining speed optimization for audio decoding.
           mkdir -p .cargo
           cat >> .cargo/config.toml <<'TOML'
           [profile.release]
           opt-level = "s"
+          lto = "thin"
           # PCM interleaving and generic resampling are compiled in enji-core.
           [profile.release.package.enji-core]
           opt-level = 3

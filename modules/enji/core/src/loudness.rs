@@ -2,18 +2,27 @@
 //! Look up one decision before play. Only run `measure` / `content_key` on the
 //! caller's bounded background worker, on a successfully finished, non-preview source.
 
-use super::{Stream, TrackDecoder};
+#[cfg(not(target_os = "watchos"))]
+use super::TrackDecoder;
+use super::Stream;
 use crate::store;
+#[cfg(not(target_os = "watchos"))]
 use ebur128::{Channel, EbuR128, Mode};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
     collections::VecDeque,
     fs,
-    io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
     path::Path,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(not(target_os = "watchos"))]
+use std::{
+    io::{BufReader, Cursor, Seek, SeekFrom},
+    sync::Arc,
+};
+#[cfg(not(target_os = "watchos"))]
 use symphonia::core::{audio::{Channels, SampleBuffer, SignalSpec}, errors::Error};
 
 pub const TARGET_LUFS: f32 = -18.0;
@@ -224,7 +233,9 @@ impl Cache {
 
 /// `Cursor<Bytes>` is seekable, knows its exact length, and never competes
 /// with playback for the growing buffer or its cursor.
+#[cfg(not(target_os = "watchos"))]
 struct Bytes(Arc<Vec<u8>>);
+#[cfg(not(target_os = "watchos"))]
 impl AsRef<[u8]> for Bytes {
     fn as_ref(&self) -> &[u8] { self.0.as_slice() }
 }
@@ -237,6 +248,7 @@ fn sealed_reader(stream: &Stream) -> Option<super::Reader> {
 }
 
 // Large ID3 covers should be skipped, not copied into the header window.
+#[cfg(not(target_os = "watchos"))]
 fn disk_header(stream: &Stream) -> Option<([u8; 10], u64)> {
     let mut reader = sealed_reader(stream)?;
     let mut header = [0; 10];
@@ -251,6 +263,7 @@ fn disk_header(stream: &Stream) -> Option<([u8; 10], u64)> {
 }
 
 // Skip large tags and artwork between the RIFF header and its layout.
+#[cfg(not(target_os = "watchos"))]
 fn disk_wave_layout(stream: &Stream, start: u64, channels: Channels) -> Option<bool> {
     let mut reader = sealed_reader(stream)?;
     reader.seek(SeekFrom::Start(start.checked_add(12)?)).ok()?;
@@ -270,6 +283,7 @@ fn disk_wave_layout(stream: &Stream, start: u64, channels: Channels) -> Option<b
     }
 }
 
+#[cfg(not(target_os = "watchos"))]
 fn id3_size(header: &[u8]) -> Option<usize> {
     if !matches!(header[3], 2..=4) || header[6..].iter().any(|b| b & 0x80 != 0) { return None; }
     let size = header[6..].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b));
@@ -277,6 +291,7 @@ fn id3_size(header: &[u8]) -> Option<usize> {
 }
 
 /// Skip only complete leading ID3v2 tags; don't scan a picture for audio sync.
+#[cfg(not(target_os = "watchos"))]
 fn after_id3(mut bytes: &[u8]) -> Option<&[u8]> {
     while bytes.starts_with(b"ID3") {
         let header = bytes.get(..10)?;
@@ -288,6 +303,7 @@ fn after_id3(mut bytes: &[u8]) -> Option<&[u8]> {
 /// A raw stream has no container end marker. Its demuxer both scans past bad
 /// sync and represents a torn final frame with the same UnexpectedEof as a
 /// clean end. Account for the bytes of *every* packet it actually delivered.
+#[cfg(not(target_os = "watchos"))]
 struct RawFrames<'a> {
     remaining: &'a [u8],
     adts: bool,
@@ -295,6 +311,7 @@ struct RawFrames<'a> {
     counted: bool,
 }
 
+#[cfg(not(target_os = "watchos"))]
 impl RawFrames<'_> {
     fn accept(&mut self, packet: &[u8]) -> Option<()> {
         if self.adts {
@@ -334,12 +351,14 @@ impl RawFrames<'_> {
 
 // Keep the same torn-frame checks for file-backed MP3/ADTS. Reuse a small
 // packet buffer and look ahead only once for a leading Xing/Info frame.
+#[cfg(not(target_os = "watchos"))]
 struct DiskFrames {
     file: BufReader<super::Reader>,
     scratch: Vec<u8>,
     left: u64,
 }
 
+#[cfg(not(target_os = "watchos"))]
 impl DiskFrames {
     fn new(stream: &Stream, start: u64) -> Option<Self> {
         let mut reader = sealed_reader(stream)?;
@@ -394,6 +413,7 @@ impl DiskFrames {
 /// The RIFF reader synthesizes a speaker mask from just a channel count when
 /// WAVEFORMATEXTENSIBLE is missing, and repairs incorrect explicit masks. Do
 /// not use either guess when deciding which channel is LFE or surround.
+#[cfg(not(target_os = "watchos"))]
 fn known_layout(payload: &[u8], channels: Channels) -> bool {
     if channels.count() <= 2 { return true; }
     if payload.starts_with(b"FORM") { return false; } // AIFF supplies only a channel count.
@@ -413,6 +433,7 @@ fn known_layout(payload: &[u8], channels: Channels) -> bool {
     false
 }
 
+#[cfg(not(target_os = "watchos"))]
 fn channel_map(mask: Channels) -> Option<Vec<Channel>> {
     // Symphonia interleaves in mask order. Never use EbuR128's default
     // six-channel ordering for an unknown layout or ignore surround channels.
@@ -436,6 +457,13 @@ fn channel_map(mask: Channels) -> Option<Vec<Channel>> {
 /// playback meter/beat writes. The caller admits at most one worker. A
 /// successful receipt (even without Content-Length) is necessary, not sufficient:
 /// decoding must also finish, preserve layout and account for the full track.
+#[cfg(target_os = "watchos")]
+pub fn measure(_stream: &Stream, _expected_seconds: f64, _cancel: &AtomicBool) -> Option<Info> {
+    // Watch UI exposes no loudness normalization toggle; skip ebur128 and extra decode CPU.
+    None
+}
+
+#[cfg(not(target_os = "watchos"))]
 pub fn measure(stream: &Stream, expected_seconds: f64, cancel: &AtomicBool) -> Option<Info> {
     if cancel.load(Ordering::Relaxed) { return None; }
     let bytes = stream.complete_bytes();
