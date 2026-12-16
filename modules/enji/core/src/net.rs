@@ -7450,6 +7450,7 @@ impl Worker {
         #[cfg(target_os = "watchos")]
         if self.watch.opening_expired(self.token, Instant::now()) {
             crate::watch_health::HEALTH.source_failed();
+            self.watch.link.observe(0);
             self.stop_loading();
             self.shared.fail("取歌超时，点播放重试或打开「已缓存」");
             return;

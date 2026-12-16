@@ -5824,7 +5824,7 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 }
                 if app.watch_auto_quality {
                     Button(id: watch_auto_selected, label: tr! { "zh-Hans" => "自动", "en" => "Auto" }, icon: "checkmark", prominence: prominent, shape: capsule, height: 44, width: fill) => app.auto_quality()
-                    Text(content: tr! { "zh-Hans" => "按网速切换 · 极高至 Hi-Res", "en" => "Adapts from Extra High to Hi-Res" }, font_size: 12, emphasis: secondary, lines: 2)
+                    Text(content: tr! { "zh-Hans" => "优先用缓存，联网时按网速和电量选择音质", "en" => "Cache first. Streaming adapts to speed and battery." }, font_size: 12, emphasis: secondary, lines: 3)
                 } else {
                     Button(id: watch_auto_quality, label: tr! { "zh-Hans" => "自动", "en" => "Auto" }, icon: "waveform", shape: capsule, height: 44, width: fill) => app.auto_quality()
                 }

@@ -1,7 +1,8 @@
 //! A view of committed watch audio files. The files, not a separate
 //! playlist or a network response, determine which songs are available.
 use super::{
-    CachedTrack, Quality, audio_dir, audio_path, cache_key, list_audio, lookup_audio, quality_tag,
+    CachedTrack, Quality, audio_dir, audio_path, cache_key, list_audio, lookup_audio_in,
+    quality_tag,
 };
 use enji_kit::convert;
 use enji_protocol::enji::Song;
@@ -21,24 +22,34 @@ const TIERS: [Quality; 5] = [
 ];
 
 pub(crate) fn find(id: i64, preferred: &Quality, allow_other: bool) -> Option<(PathBuf, Quality)> {
-    lookup_audio(id, preferred)
-        .map(|path| (path, preferred.clone()))
-        .or_else(|| {
-            if !allow_other {
-                return None;
-            }
-            TIERS
-                .into_iter()
-                .filter(|q| q != preferred)
-                .find_map(|q| lookup_audio(id, &q).map(|path| (path, q)))
-        })
+    find_in(&audio_dir(), id, preferred, allow_other)
 }
 
-/// Auto can reuse any of the three allowed local encodes without opening the radio.
+fn find_in(
+    dir: &Path,
+    id: i64,
+    preferred: &Quality,
+    allow_other: bool,
+) -> Option<(PathBuf, Quality)> {
+    if id <= 0 {
+        return None;
+    }
+    std::iter::once(preferred.clone())
+        .chain(TIERS.into_iter().filter(|q| allow_other && q != preferred))
+        .find_map(|q| lookup_audio_in(dir, &cache_key(id, &q)).map(|path| (path, q)))
+}
+
+/// Use the best complete local copy, including older lower-bitrate downloads.
 pub(crate) fn automatic(id: i64) -> Option<Quality> {
-    [Quality::Hires, Quality::Lossless, Quality::Exhigh]
-        .into_iter()
-        .find(|tier| present(id, tier))
+    automatic_in(&audio_dir(), id)
+}
+
+fn automatic_in(dir: &Path, id: i64) -> Option<Quality> {
+    TIERS.into_iter().find(|tier| {
+        super::audio_path_in(dir, &cache_key(id, tier))
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
 }
 
 /// Do not refresh eviction timestamps just for looking ahead.
@@ -69,8 +80,6 @@ fn track(key: &str) -> Option<i64> {
 pub(crate) fn ids() -> HashSet<i64> {
     super::list_audio_in(&audio_dir())
         .iter()
-        // Legacy low-quality entries remain accessible from the explicit offline list.
-        .filter(|f| !f.key.ends_with("_standard") && !f.key.ends_with("_higher"))
         .filter_map(|f| track(&f.key))
         .collect()
 }
@@ -176,6 +185,20 @@ mod tests {
             fs::write(dir.join(name), data).unwrap();
         }
         let entries = super::super::list_audio_in(&dir);
+        assert_eq!(automatic_in(&dir, 31), Some(Quality::Hires));
+        assert_eq!(automatic_in(&dir, 42), Some(Quality::Standard));
+        assert_eq!(automatic_in(&dir, 73), None);
+        assert_eq!(automatic_in(&dir, 55), None);
+        assert_eq!(
+            find_in(&dir, 31, &Quality::Hires, true).unwrap().1,
+            Quality::Hires
+        );
+        assert_eq!(
+            find_in(&dir, 42, &Quality::Hires, true).unwrap().1,
+            Quality::Standard
+        );
+        assert!(find_in(&dir, 42, &Quality::Hires, false).is_none());
+        assert!(find_in(&dir, 73, &Quality::Hires, true).is_none());
         let rows = collect(&dir, entries, &dir);
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|s| s.id == 42 && s.name == "old"));

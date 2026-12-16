@@ -7,34 +7,103 @@ const LOSSLESS_UP: u64 = 500_000;
 const LOSSLESS_DOWN: u64 = 300_000;
 const HIRES_UP: u64 = 1_500_000;
 const HIRES_DOWN: u64 = 900_000;
+const FRESH: Duration = Duration::from_secs(8 * 60);
 
 #[derive(Default)]
 pub(super) struct Link {
     latest: Option<(Instant, Quality)>,
+    qualifying: bool,
 }
 
 impl Link {
     pub(super) fn tier(&self) -> Quality {
         self.latest
             .as_ref()
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(900))
+            .filter(|(at, _)| at.elapsed() < FRESH)
             .map_or(Quality::Exhigh, |(_, tier)| tier.clone())
     }
 
-    /// One step up per complete transfer. Leave a margin between upgrade and
-    /// downgrade thresholds. A broken transfer immediately resets to Exhigh.
+    /// Require two consecutive qualifying downloads per upgrade. A single
+    /// bad transfer lowers the next request without interrupting this song.
     pub(super) fn observe(&mut self, rate: u64) {
         use Quality::*;
-        let next = match self.tier() {
+        let current = self.tier();
+        let consecutive = std::mem::take(&mut self.qualifying)
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < FRESH);
+        let next = match current {
             _ if rate < LOSSLESS_DOWN => Exhigh,
-            Hires if rate >= HIRES_DOWN => Hires,
-            Lossless if rate >= HIRES_UP => Hires,
-            Hires | Lossless => Lossless,
-            _ if rate >= LOSSLESS_UP => Lossless,
-            _ => Exhigh,
+            Hires if rate < HIRES_DOWN => Lossless,
+            Exhigh if rate >= LOSSLESS_UP => {
+                self.qualifying = !consecutive;
+                if consecutive { Lossless } else { Exhigh }
+            }
+            Lossless if rate >= HIRES_UP => {
+                self.qualifying = !consecutive;
+                if consecutive { Hires } else { Lossless }
+            }
+            other => other,
         };
         self.latest = Some((Instant::now(), next));
     }
+}
+
+fn limit(tier: Quality, charge: f32) -> Quality {
+    if !(0.0..=1.0).contains(&charge) {
+        return tier;
+    }
+    if charge <= 0.20 {
+        Quality::Exhigh
+    } else if charge <= 0.40 && tier == Quality::Hires {
+        Quality::Lossless
+    } else {
+        tier
+    }
+}
+
+/// Called only after a cache miss. Read the battery once on the main queue,
+/// restoring the previous monitoring state. Never poll or block the audio thread.
+pub(super) async fn for_download(tier: Quality, automatic: bool) -> Quality {
+    if !automatic || !matches!(tier, Quality::Hires | Quality::Lossless) {
+        return tier;
+    }
+    #[cfg(target_os = "watchos")]
+    {
+        use objc2::{
+            msg_send,
+            rc::Retained,
+            runtime::{AnyClass, AnyObject, Bool},
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if tx.is_closed() {
+                return;
+            }
+            let Some(class) = AnyClass::get(c"WKInterfaceDevice") else {
+                return;
+            };
+            // WatchKit is linked by watch_audio. All four selectors are
+            // available on the deployment target (watchOS 11).
+            unsafe {
+                let device: Retained<AnyObject> = msg_send![class, currentDevice];
+                let enabled: Bool = msg_send![&*device, isBatteryMonitoringEnabled];
+                if !enabled.as_bool() {
+                    let _: () = msg_send![&*device, setBatteryMonitoringEnabled: Bool::YES];
+                }
+                let charge: f32 = msg_send![&*device, batteryLevel];
+                if !enabled.as_bool() {
+                    let _: () = msg_send![&*device, setBatteryMonitoringEnabled: Bool::NO];
+                }
+                let _ = tx.send(charge);
+            }
+        });
+        if let Ok(Ok(charge)) = tokio::time::timeout(Duration::from_millis(100), rx).await {
+            return limit(tier, charge);
+        }
+    }
+    tier
 }
 
 /// Measure only actual downloading time, excluding the intentional suspension
@@ -60,14 +129,18 @@ mod tests {
         assert_eq!(link.tier(), Exhigh);
         for (rate, expected) in [
             (80_000, Exhigh),
-            (1_900_000, Lossless),
+            (1_900_000, Exhigh),
+            (350_000, Exhigh),
+            (1_900_000, Exhigh),
+            (1_600_000, Lossless),
+            (1_600_000, Lossless),
             (1_600_000, Hires),
             (1_080_000, Hires),
             (800_000, Lossless),
             (350_000, Lossless),
             (270_000, Exhigh),
+            (3_000_000, Exhigh),
             (3_000_000, Lossless),
-            (3_000_000, Hires),
             (0, Exhigh),
         ] {
             link.observe(rate);
@@ -80,6 +153,30 @@ mod tests {
             Hires,
         ));
         assert_eq!(link.tier(), Exhigh);
+    }
+
+    #[test]
+    fn watch_stale_sample_cannot_qualify_for_an_upgrade() {
+        let mut link = Link::default();
+        link.observe(2_000_000);
+        link.latest.as_mut().unwrap().0 = Instant::now() - FRESH;
+        link.observe(2_000_000);
+        assert_eq!(link.tier(), Exhigh);
+        link.observe(2_000_000);
+        assert_eq!(link.tier(), Lossless);
+    }
+
+    #[test]
+    fn watch_battery_only_caps_the_network_recommendation() {
+        for q in [Exhigh, Lossless, Hires] {
+            for level in [-1.0, f32::NAN, 1.1, 0.41, 1.0] {
+                assert_eq!(limit(q.clone(), level), q);
+            }
+            assert_eq!(limit(q.clone(), 0.20), Exhigh);
+        }
+        assert_eq!(limit(Hires, 0.21), Lossless);
+        assert_eq!(limit(Hires, 0.40), Lossless);
+        assert_eq!(limit(Exhigh, 0.40), Exhigh);
     }
 
     #[test]

@@ -25,23 +25,6 @@ const OPEN: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(3);
 
-fn low_power() -> bool {
-    #[cfg(target_os = "watchos")]
-    { objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled() }
-    #[cfg(not(target_os = "watchos"))]
-    { false }
-}
-
-// A throughput sample from before Low Power Mode can be up to 15 minutes old.
-// Only constrain automatic network requests. Cached audio keeps its quality.
-fn network_tier(tier: Quality, automatic: bool, reduced: bool) -> Quality {
-    if automatic && reduced { Quality::Exhigh } else { tier }
-}
-
-fn open_budget(reduced: bool) -> Duration {
-    if reduced { Duration::from_secs(6) } else { OPEN }
-}
-
 // Owned by the worker select loop. On resume, completion or track change
 // the wait is dropped instead of leaving a detached task to wake the watch.
 pub(super) async fn hold_timeout(since: Option<Instant>) {
@@ -56,6 +39,7 @@ struct Prepared {
     track: TrackAddress,
     tier: Quality,
     fetching: Duration,
+    unstable: bool,
     response: Response,
     total: Option<u64>,
     prefix: Vec<u8>,
@@ -315,11 +299,8 @@ impl Worker {
             return;
         };
         let (tier, automatic) = self.watch_tier();
-        let reduced = low_power();
-        let tier = network_tier(tier, automatic, reduced);
         let cached = if automatic {
             library::automatic(song.id).is_some()
-                || (reduced && [Quality::Higher, Quality::Standard].iter().any(|q| library::present(song.id, q)))
         } else {
             library::present(song.id, &tier)
         };
@@ -329,7 +310,8 @@ impl Worker {
         let http = self.http.clone();
         let (id, quality) = (song.id, tier.clone());
         let task = tokio::spawn(async move {
-            let budget = if recovering { OPEN * 2 } else { open_budget(reduced) };
+            let quality = watch_quality::for_download(quality, automatic).await;
+            let budget = if recovering { OPEN * 2 } else { OPEN };
             timeout(budget, prepare(&http, &song, &quality, true))
                 .await
                 .map_err(|_| "预缓冲超时".to_owned())?
@@ -344,11 +326,9 @@ impl Worker {
 
     pub(super) fn load_watch(&mut self, song: Song) {
         let (tier, automatic) = self.watch_tier();
-        let reduced = low_power();
-        let tier = network_tier(tier, automatic, reduced);
         let token = self.token;
         self.watch.opening = Some((token, Instant::now()));
-        crate::watch_health::HEALTH.opening(reduced);
+        crate::watch_health::HEALTH.opening();
         let jobs = self.jobs.clone();
         let previous = self.watch.after_end.take();
         let offline = self.queue_list == CACHED_LIST;
@@ -356,13 +336,11 @@ impl Worker {
         let pending = self.watch.next.take().filter(|p| {
             p.id == song.id && p.tier == tier && p.since.elapsed() < Duration::from_secs(25)
         });
-        let local = if automatic || substitute {
-            library::automatic(song.id)
-        } else {
-            None
-        };
+        // Walk the cache once, best first. A hit needs neither a battery
+        // reading nor an online request, even for a legacy bitrate.
+        let preferred = if automatic || substitute { &Quality::Hires } else { &tier };
         if let Some((path, actual)) =
-            library::find(song.id, local.as_ref().unwrap_or(&tier), offline || (automatic && reduced))
+            library::find(song.id, preferred, offline || automatic || substitute)
         {
             play_file(&jobs, token, path, actual);
             return;
@@ -379,7 +357,7 @@ impl Worker {
             let lead = pending
                 .as_ref()
                 .map_or(Duration::ZERO, |p| p.since.elapsed());
-            let opening = acquire(&http, &song, &tier, pending, automatic, reduced);
+            let opening = acquire(&http, &song, &tier, pending, automatic);
             tokio::pin!(opening);
             // Give automatic transitions a local escape route on a slow handoff.
             // A foreground selection and a resumed song always keep their identity.
@@ -387,15 +365,10 @@ impl Worker {
             let result = tokio::select! {
                 biased;
                 result = &mut opening => result,
-                _ = sleep(SLOW.saturating_sub(lead)), if previous.is_some() || reduced => {
+                _ = sleep(SLOW.saturating_sub(lead)), if previous.is_some() => {
                     checked = true;
-                    // Never replace a tap with a different song. Use the same
-                    // fallback as a failed request, without waiting for two timeouts.
-                    if reduced && let Some((path, actual)) = library::find(song.id, &tier, true) {
-                        play_file(&jobs, token, path, actual);
-                        return;
-                    }
-                    if previous.is_some() { fallback(&jobs, token, previous).await; }
+                    let _ = jobs.send(Job::WatchRate { token, bytes_per_sec: 0 });
+                    fallback(&jobs, token, previous).await;
                     opening.await
                 }
             };
@@ -521,6 +494,7 @@ async fn prepare(
     tier: &Quality,
     warm: bool,
 ) -> Result<Prepared, String> {
+    let requested = Instant::now();
     let track = resolve_track(&enji_kit::client(), song, tier).await?;
     let started = Instant::now();
     let mut response = http
@@ -556,6 +530,7 @@ async fn prepare(
     Ok(Prepared {
         tier: tier.clone(),
         fetching: started.elapsed(),
+        unstable: requested.elapsed() >= SLOW,
         track,
         response,
         total,
@@ -569,7 +544,6 @@ async fn acquire(
     tier: &Quality,
     pending: Option<Pending>,
     automatic: bool,
-    reduced: bool,
 ) -> Result<Prepared, String> {
     let had_prefetch = pending.is_some();
     if let Some(mut pending) = pending
@@ -581,14 +555,32 @@ async fn acquire(
     }
     // The per-attempt deadline includes metadata, DNS, connection and first byte.
     let floor = if automatic { &Quality::Exhigh } else { tier };
-    let selected = if had_prefetch { floor } else { tier };
-    let budget = open_budget(reduced);
-    match open(http, song, selected, budget).await {
+    let selected = if had_prefetch {
+        floor.clone()
+    } else {
+        watch_quality::for_download(tier.clone(), automatic).await
+    };
+    let budget = first_attempt(&selected, automatic);
+    match open(http, song, &selected, budget).await {
         Err(e) if transient(&e) => {
-            sleep(Duration::from_millis(if reduced { 500 } else { 1200 })).await;
-            open(http, song, floor, budget).await
+            sleep(Duration::from_millis(if automatic { 400 } else { 1200 })).await;
+            let mut recovered = open(http, song, floor, OPEN).await?;
+            recovered.unstable = true;
+            Ok(recovered)
+        }
+        Ok(mut prepared) => {
+            prepared.unstable |= had_prefetch;
+            Ok(prepared)
         }
         result => result,
+    }
+}
+
+fn first_attempt(tier: &Quality, automatic: bool) -> Duration {
+    if automatic && matches!(tier, Quality::Hires | Quality::Lossless) {
+        Duration::from_secs(4)
+    } else {
+        OPEN
     }
 }
 
@@ -665,11 +657,17 @@ async fn play_stream(
     let Prepared {
         tier,
         fetching,
+        unstable,
         track,
         mut response,
         total,
         prefix,
     } = prepared;
+    // A slow start or a retry isn't evidence for an upgrade, even if
+    // the remaining bytes arrive in a single burst.
+    if unstable {
+        let _ = jobs.send(Job::WatchRate { token, bytes_per_sec: 0 });
+    }
     let tag = response
         .headers()
         .get(header::ETAG)
@@ -732,7 +730,7 @@ async fn play_stream(
                     let _ = jobs.send(Job::PruneCache);
                 }
                 if !track.preview {
-                    if let Some(bytes_per_sec) = watch_quality::sample(
+                    if !unstable && let Some(bytes_per_sec) = watch_quality::sample(
                         offset,
                         fetching + resumed.elapsed(),
                         attempts > 0 || crate::watch_health::HEALTH.input_gaps() != input_gaps,
@@ -788,11 +786,12 @@ mod tests {
     }
 
     #[test]
-    fn watch_low_power_limits_auto_network_but_keeps_manual_quality() {
-        assert_eq!(network_tier(Quality::Hires, true, true), Quality::Exhigh);
-        assert_eq!(network_tier(Quality::Lossless, false, true), Quality::Lossless);
-        assert_eq!(network_tier(Quality::Hires, true, false), Quality::Hires);
-        assert!(open_budget(true) * 2 + Duration::from_millis(1900) < Duration::from_secs(20));
+    fn watch_short_first_attempt_is_only_for_automatic_lossless_streams() {
+        for tier in [Quality::Hires, Quality::Lossless] {
+            assert_eq!(first_attempt(&tier, true), Duration::from_secs(4));
+            assert_eq!(first_attempt(&tier, false), OPEN);
+        }
+        assert_eq!(first_attempt(&Quality::Exhigh, true), OPEN);
     }
 
     #[test]
@@ -892,6 +891,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_slow_open_cannot_upgrade_after_a_fast_burst() {
+        let http = Client::builder().no_proxy().build().unwrap();
+        let (url, mock) = server(vec!["200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx"]);
+        let response = http.get(&url).send().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let prefix = vec![0; 600 * 1024];
+        let total = Some(prefix.len() as u64 + 1);
+        let track = TrackAddress {
+            url,
+            preview: false,
+            format: String::new(),
+            key: None,
+            cache_quality: None,
+        };
+        play_stream(&http, &tx, 11, &song(12, 0), Prepared {
+            tier: Quality::Exhigh,
+            fetching: Duration::from_millis(5),
+            unstable: true,
+            track,
+            response,
+            total,
+            prefix,
+        }).await;
+        let mut samples = Vec::new();
+        let mut complete = false;
+        while let Ok(job) = rx.try_recv() {
+            match job {
+                Job::WatchRate { token: 11, bytes_per_sec } => samples.push(bytes_per_sec),
+                Job::SourceComplete { token: 11, .. } => complete = true,
+                _ => {}
+            }
+        }
+        assert!(complete);
+        assert_eq!(samples, [0]);
+        assert_eq!(mock.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn watch_interrupted_transfer_continues_at_exact_byte_offset() {
         let http = Client::builder().no_proxy().build().unwrap();
         let (url, mock) = server(vec![
@@ -917,6 +954,7 @@ mod tests {
             Prepared {
                 tier: Quality::Exhigh,
                 fetching: Duration::ZERO,
+                unstable: false,
                 track,
                 response,
                 total,
@@ -996,6 +1034,7 @@ mod tests {
                 Prepared {
                     tier: Quality::Exhigh,
                     fetching: Duration::ZERO,
+                    unstable: false,
                     track,
                     response,
                     total,
@@ -1050,6 +1089,7 @@ mod tests {
             Prepared {
                 tier: Quality::Exhigh,
                 fetching: Duration::ZERO,
+                unstable: false,
                 track,
                 response,
                 total,
