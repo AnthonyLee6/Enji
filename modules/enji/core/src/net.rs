@@ -1830,6 +1830,24 @@ fn param(value: impl ToString) -> String {
     value.to_string()
 }
 
+#[cfg(any(target_os = "watchos", test))]
+fn watch_remote_command(
+    command: bern::now_playing::Command,
+    sync_paused: impl FnOnce() -> bool,
+) -> bern::now_playing::Command {
+    use bern::now_playing::Command;
+    // AudioChanged and headset commands have different senders. Consume any
+    // published interruption before resolving Toggle for both metrics and playback.
+    match command {
+        Command::Play | Command::Pause => {
+            sync_paused();
+            command
+        }
+        Command::Toggle => if sync_paused() { Command::Play } else { Command::Pause },
+        _ => command,
+    }
+}
+
 impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
@@ -1838,13 +1856,13 @@ impl Worker {
             #[cfg(target_os = "watchos")]
             Job::WatchRemote(command) => {
                 use bern::now_playing::Command;
-                // AudioChanged and headset commands have different senders.
-                // Consume a published interruption before interpreting Play.
-                if command == Command::Play { self.tick(); }
+                let command = watch_remote_command(command, || {
+                    self.tick();
+                    self.paused
+                });
                 match command {
                     Command::Play => crate::watch_health::HEALTH.remote(true),
                     Command::Pause => crate::watch_health::HEALTH.remote(false),
-                    Command::Toggle => crate::watch_health::HEALTH.remote(self.paused),
                     _ => {}
                 }
                 self.media_command(command);
@@ -7374,7 +7392,7 @@ impl Worker {
         {
             // A remote Pause is also an explicit veto during a system pause.
             // A single-ear removal commonly leaves the output route unchanged.
-            if command == Command::Pause || (command == Command::Toggle && !self.paused) {
+            if command == Command::Pause {
                 self.watch.recovery.remote_pause(self.token);
                 if self.paused { return; }
                 if self.stream.is_some() && !self.shared.read(|s| s.buffering) {
@@ -7383,7 +7401,7 @@ impl Worker {
                     return;
                 }
             }
-            if matches!(command, Command::Play | Command::Toggle) && self.watch.recovery.defer_play(self.token) {
+            if command == Command::Play && self.watch.recovery.defer_play(self.token) {
                 return;
             }
         }
@@ -8154,6 +8172,30 @@ fn arrange(songs: &mut [Song], order: &SongOrder, reversed: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watch_remote_toggle_uses_the_pause_published_by_an_interruption() {
+        use bern::now_playing::Command::*;
+        use crate::watch_session::{Event, Recovery};
+        let mut recovery = Recovery::default();
+        let command = super::watch_remote_command(Toggle, || {
+            assert!(!recovery.observe(7, true, &[Event::Began], true, super::Instant::now()));
+            true
+        });
+        assert!(command == Play);
+        assert!(recovery.defer_play(7));
+        assert!(super::watch_remote_command(Toggle, || false) == Pause);
+        for command in [Play, Pause] {
+            let mut synced = false;
+            let resolved = super::watch_remote_command(command, || {
+                synced = true;
+                true
+            });
+            assert!(resolved == command);
+            assert!(synced);
+        }
+        assert!(super::watch_remote_command(Next, || panic!()) == Next);
+    }
+
     #[test]
     fn watch_quality_survives_restart_and_uses_a_distinct_source() {
         use super::{Quality::*, audio_cache, initial_state, settings_value, state_from_settings};

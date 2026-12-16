@@ -24,6 +24,13 @@ const PREFIX: usize = 384 * 1024;
 const OPEN: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(3);
+const PREFETCH_WAIT: Duration = Duration::from_millis(1400);
+
+fn fallback_delay(lead: Duration) -> Duration {
+    // Even a long prefetch gets its full handoff window and a short head
+    // start on a fresh connection before we try a different cached song.
+    SLOW.saturating_sub(lead).max(PREFETCH_WAIT + Duration::from_millis(400))
+}
 
 // Owned by the worker select loop. On resume, completion or track change
 // the wait is dropped instead of leaving a detached task to wake the watch.
@@ -365,7 +372,7 @@ impl Worker {
             let result = tokio::select! {
                 biased;
                 result = &mut opening => result,
-                _ = sleep(SLOW.saturating_sub(lead)), if previous.is_some() => {
+                _ = sleep(fallback_delay(lead)), if previous.is_some() => {
                     checked = true;
                     let _ = jobs.send(Job::WatchRate { token, bytes_per_sec: 0 });
                     fallback(&jobs, token, previous).await;
@@ -547,7 +554,7 @@ async fn acquire(
 ) -> Result<Prepared, String> {
     let had_prefetch = pending.is_some();
     if let Some(mut pending) = pending
-        && let Ok(Ok(Ok(prepared))) = timeout(Duration::from_millis(1400), &mut pending.task).await
+        && let Ok(Ok(Ok(prepared))) = timeout(PREFETCH_WAIT, &mut pending.task).await
     {
         #[cfg(target_os = "watchos")]
         prepared.response.resume();
@@ -783,6 +790,21 @@ mod tests {
 
     fn song(id: i64, index: usize) -> Song {
         enji_kit::convert::song_from_json(&serde_json::json!({"id": id}), index)
+    }
+
+    #[test]
+    fn watch_fallback_leaves_time_for_an_inflight_prefetch() {
+        assert_eq!(fallback_delay(Duration::ZERO), SLOW);
+        assert_eq!(fallback_delay(Duration::from_secs(1)), SLOW - Duration::from_secs(1));
+        for lead in [
+            Duration::from_secs(2),
+            SLOW,
+            Duration::from_secs_f64(LEAD),
+            Duration::from_secs_f64(RECOVERY_LEAD),
+        ] {
+            let delay = fallback_delay(lead);
+            assert!(delay > PREFETCH_WAIT && delay <= SLOW, "{lead:?} lead left {delay:?}");
+        }
     }
 
     #[test]
