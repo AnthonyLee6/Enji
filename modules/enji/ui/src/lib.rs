@@ -5843,7 +5843,7 @@ pub fn watch_settings_list(app: enji::Client) -> impl View {
                 watch_renewal(status: true)
                 Button(id: playback_health, label: tr! { "zh-Hans" => "播放诊断", "en" => "Playback Check" }, icon: "waveform.path.ecg", shape: capsule, height: 44, width: fill) => app.show_playback_health()
                 if app.playback_health != "" {
-                    Text(content: app.playback_health, font_size: 13, emphasis: secondary, lines: 7)
+                    Text(content: app.playback_health, font_size: 13, emphasis: secondary, lines: 14)
                     Text(content: tr! { "zh-Hans" => "仅本机 · 再点刷新", "en" => "On device · Tap to refresh" }, font_size: 12, emphasis: secondary)
                 }
             }

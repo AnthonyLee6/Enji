@@ -4,7 +4,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 fn elapsed_ms() -> u64 {
@@ -25,6 +25,11 @@ pub(crate) struct Health {
     resumes: AtomicU32,
     remote_plays: AtomicU32,
     remote_pauses: AtomicU32,
+    reduced: AtomicU32,
+    source_ms: AtomicU64,
+    output_ms: AtomicU64,
+    source_failures: AtomicU32,
+    output_failures: AtomicU32,
 }
 
 impl Health {
@@ -40,6 +45,11 @@ impl Health {
             resumes: AtomicU32::new(0),
             remote_plays: AtomicU32::new(0),
             remote_pauses: AtomicU32::new(0),
+            reduced: AtomicU32::new(0),
+            source_ms: AtomicU64::new(0),
+            output_ms: AtomicU64::new(0),
+            source_failures: AtomicU32::new(0),
+            output_failures: AtomicU32::new(0),
         }
     }
 
@@ -95,9 +105,36 @@ impl Health {
         counter.fetch_add(1, Relaxed);
     }
 
+    pub fn opening(&self, reduced: bool) {
+        self.reduced.store(u32::from(reduced), Relaxed);
+        self.source_ms.store(0, Relaxed);
+        self.output_ms.store(0, Relaxed);
+    }
+
+    pub fn source_ready(&self, elapsed: Duration) {
+        self.source_ms.store(elapsed.as_millis() as u64, Relaxed);
+    }
+
+    pub fn output_ready(&self, elapsed: Duration) {
+        self.output_ms.store(elapsed.as_millis() as u64, Relaxed);
+    }
+
+    pub fn source_failed(&self) {
+        self.source_failures.fetch_add(1, Relaxed);
+    }
+
+    pub fn output_failed(&self) {
+        self.output_failures.fetch_add(1, Relaxed);
+    }
+
     pub fn summary(&self) -> String {
         format!(
-            "本次运行 · 累计次数\n等待数据时缺音  {}\n其他缓冲耗尽  {}\n其中切换后 3 秒内  {}\n音频引擎意外停止  {}\n系统中断 {} · 自动续播 {}\n遥控暂停 {} · 播放 {}",
+            "最近点歌 · {}\n取歌 {} ms · 输出 {} ms\n累计失败 · 取歌 {} 输出 {}\n等待数据时缺音  {}\n其他缓冲耗尽  {}\n其中切换后 3 秒内  {}\n音频引擎意外停止  {}\n系统中断 {} · 自动续播 {}\n遥控暂停 {} · 播放 {}",
+            if self.reduced.load(Relaxed) != 0 { "低电量模式" } else { "普通模式" },
+            self.source_ms.load(Relaxed),
+            self.output_ms.load(Relaxed),
+            self.source_failures.load(Relaxed),
+            self.output_failures.load(Relaxed),
             self.starved_input.load(Relaxed),
             self.starved_other.load(Relaxed),
             self.transition_gaps.load(Relaxed),
@@ -149,5 +186,11 @@ mod tests {
         health.remote(true);
         assert!(health.summary().contains("系统中断 1 · 自动续播 1"));
         assert!(health.summary().contains("遥控暂停 1 · 播放 1"));
+        health.opening(true);
+        health.source_ready(Duration::from_millis(125));
+        health.output_ready(Duration::from_millis(700));
+        health.source_failed();
+        health.output_failed();
+        assert!(health.summary().contains("低电量模式\n取歌 125 ms · 输出 700 ms\n累计失败 · 取歌 1 输出 1"));
     }
 }

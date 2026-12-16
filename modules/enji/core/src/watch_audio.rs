@@ -432,6 +432,20 @@ impl Output {
             self.mixer.run(true);
             return true;
         }
+        // A remote Pause from one AirPod stops the engine but normally
+        // leaves the long-form session active. Avoid asking watchOS to
+        // choose an output again in the background on this fast path.
+        if self.session_active && !self.events.needs_rebuild() && self.same_headphones() {
+            let started = unsafe { self.engine.startAndReturnError().is_ok() && self.engine.isRunning() };
+            if started {
+                if self.events.pause_pending() || !self.same_headphones() {
+                    self.hold();
+                    return false;
+                }
+                self.mixer.run(true);
+                return true;
+            }
+        }
         if !self.events.activate(activate_session, || std::thread::sleep(Duration::from_millis(350))) {
             self.events.invalidate();
             return false;

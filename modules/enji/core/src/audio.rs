@@ -1613,6 +1613,8 @@ fn run(
     let mut no_output_reported = false;
     let mut gain_db = 0.0;
     let mut looked = Instant::now();
+    #[cfg(target_os = "watchos")]
+    let mut route_check = crate::watch_session::RouteCheck::default();
     loop {
         let mut moving = false;
         #[cfg(target_os = "watchos")]
@@ -1630,6 +1632,8 @@ fn run(
                 commands.recv_timeout(wait)
             } else if output.is_parked() {
                 commands.recv_timeout(Duration::from_millis(920))
+            } else if let Some(wait) = route_check.wait() {
+                commands.recv_timeout(wait)
             } else {
                 // An idle watch needs no polling. Commands and route events wake recv().
                 commands.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
@@ -1923,8 +1927,11 @@ fn run(
         #[cfg(target_os = "watchos")]
         let (events, lost) = {
             let playing = sink.as_ref().is_some_and(|s| !s.is_paused());
-            let events = output.session_events(playing);
+            let mut events = output.session_events(playing);
             let pause = events.iter().any(crate::watch_session::Event::pauses);
+            if route_check.update(Instant::now(), sink.is_some() && (!playing || pause), &events) {
+                events.push(crate::watch_session::Event::RouteChanged);
+            }
             let recover = !pause && playing && !output.is_engine_running();
             if recover { crate::watch_health::HEALTH.engine_stopped(); }
             let lost = pause || (recover && !output.wake());

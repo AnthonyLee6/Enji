@@ -25,6 +25,23 @@ const OPEN: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(3);
 
+fn low_power() -> bool {
+    #[cfg(target_os = "watchos")]
+    { objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled() }
+    #[cfg(not(target_os = "watchos"))]
+    { false }
+}
+
+// A throughput sample from before Low Power Mode can be up to 15 minutes old.
+// Only constrain automatic network requests. Cached audio keeps its quality.
+fn network_tier(tier: Quality, automatic: bool, reduced: bool) -> Quality {
+    if automatic && reduced { Quality::Exhigh } else { tier }
+}
+
+fn open_budget(reduced: bool) -> Duration {
+    if reduced { Duration::from_secs(6) } else { OPEN }
+}
+
 // Owned by the worker select loop. On resume, completion or track change
 // the wait is dropped instead of leaving a detached task to wake the watch.
 pub(super) async fn hold_timeout(since: Option<Instant>) {
@@ -59,6 +76,7 @@ impl Drop for Pending {
 
 #[derive(Default)]
 pub(super) struct Playback {
+    pub(super) opening: Option<(u64, Instant)>,
     pub(super) link: Link,
     pub(super) recovery: crate::watch_session::Recovery,
     pub(super) held_since: Option<Instant>,
@@ -73,7 +91,16 @@ pub(super) struct Playback {
 }
 
 impl Playback {
+    // Cover time before Ready, including a stalled download task. Only
+    // the owner of this token can time out the current selection.
+    pub(super) fn opening_expired(&self, token: u64, now: Instant) -> bool {
+        self.opening.is_some_and(|(id, since)| {
+            id == token && now.saturating_duration_since(since) >= Duration::from_secs(20)
+        })
+    }
+
     pub(super) fn cancel_active(&mut self) {
+        self.opening = None;
         if let Some(task) = self.active.take() {
             task.abort();
         }
@@ -137,6 +164,9 @@ impl Worker {
         }
         let lost = status.external_pause == Some(self.token);
         if detached || (lost && (!status.active || status.error_token == Some(self.token))) {
+            if status.error_token == Some(self.token) {
+                crate::watch_health::HEALTH.output_failed();
+            }
             self.stop_loading();
             if let Some(message) = &status.error {
                 self.shared.fail(message.clone());
@@ -285,8 +315,11 @@ impl Worker {
             return;
         };
         let (tier, automatic) = self.watch_tier();
+        let reduced = low_power();
+        let tier = network_tier(tier, automatic, reduced);
         let cached = if automatic {
             library::automatic(song.id).is_some()
+                || (reduced && [Quality::Higher, Quality::Standard].iter().any(|q| library::present(song.id, q)))
         } else {
             library::present(song.id, &tier)
         };
@@ -296,7 +329,7 @@ impl Worker {
         let http = self.http.clone();
         let (id, quality) = (song.id, tier.clone());
         let task = tokio::spawn(async move {
-            let budget = if recovering { OPEN * 2 } else { OPEN };
+            let budget = if recovering { OPEN * 2 } else { open_budget(reduced) };
             timeout(budget, prepare(&http, &song, &quality, true))
                 .await
                 .map_err(|_| "预缓冲超时".to_owned())?
@@ -311,7 +344,11 @@ impl Worker {
 
     pub(super) fn load_watch(&mut self, song: Song) {
         let (tier, automatic) = self.watch_tier();
+        let reduced = low_power();
+        let tier = network_tier(tier, automatic, reduced);
         let token = self.token;
+        self.watch.opening = Some((token, Instant::now()));
+        crate::watch_health::HEALTH.opening(reduced);
         let jobs = self.jobs.clone();
         let previous = self.watch.after_end.take();
         let offline = self.queue_list == CACHED_LIST;
@@ -325,7 +362,7 @@ impl Worker {
             None
         };
         if let Some((path, actual)) =
-            library::find(song.id, local.as_ref().unwrap_or(&tier), offline)
+            library::find(song.id, local.as_ref().unwrap_or(&tier), offline || (automatic && reduced))
         {
             play_file(&jobs, token, path, actual);
             return;
@@ -342,7 +379,7 @@ impl Worker {
             let lead = pending
                 .as_ref()
                 .map_or(Duration::ZERO, |p| p.since.elapsed());
-            let opening = acquire(&http, &song, &tier, pending, automatic);
+            let opening = acquire(&http, &song, &tier, pending, automatic, reduced);
             tokio::pin!(opening);
             // Give automatic transitions a local escape route on a slow handoff.
             // A foreground selection and a resumed song always keep their identity.
@@ -350,9 +387,15 @@ impl Worker {
             let result = tokio::select! {
                 biased;
                 result = &mut opening => result,
-                _ = sleep(SLOW.saturating_sub(lead)), if previous.is_some() => {
+                _ = sleep(SLOW.saturating_sub(lead)), if previous.is_some() || reduced => {
                     checked = true;
-                    fallback(&jobs, token, previous).await;
+                    // Never replace a tap with a different song. Use the same
+                    // fallback as a failed request, without waiting for two timeouts.
+                    if reduced && let Some((path, actual)) = library::find(song.id, &tier, true) {
+                        play_file(&jobs, token, path, actual);
+                        return;
+                    }
+                    if previous.is_some() { fallback(&jobs, token, previous).await; }
                     opening.await
                 }
             };
@@ -526,6 +569,7 @@ async fn acquire(
     tier: &Quality,
     pending: Option<Pending>,
     automatic: bool,
+    reduced: bool,
 ) -> Result<Prepared, String> {
     let had_prefetch = pending.is_some();
     if let Some(mut pending) = pending
@@ -538,17 +582,18 @@ async fn acquire(
     // The per-attempt deadline includes metadata, DNS, connection and first byte.
     let floor = if automatic { &Quality::Exhigh } else { tier };
     let selected = if had_prefetch { floor } else { tier };
-    match open(http, song, selected).await {
+    let budget = open_budget(reduced);
+    match open(http, song, selected, budget).await {
         Err(e) if transient(&e) => {
-            sleep(Duration::from_millis(1200)).await;
-            open(http, song, floor).await
+            sleep(Duration::from_millis(if reduced { 500 } else { 1200 })).await;
+            open(http, song, floor, budget).await
         }
         result => result,
     }
 }
 
-async fn open(http: &Client, song: &Song, tier: &Quality) -> Result<Prepared, String> {
-    timeout(OPEN, prepare(http, song, tier, false))
+async fn open(http: &Client, song: &Song, tier: &Quality, budget: Duration) -> Result<Prepared, String> {
+    timeout(budget, prepare(http, song, tier, false))
         .await
         .unwrap_or_else(|_| Err("网络连接超时（code -1001）".into()))
 }
@@ -740,6 +785,26 @@ mod tests {
 
     fn song(id: i64, index: usize) -> Song {
         enji_kit::convert::song_from_json(&serde_json::json!({"id": id}), index)
+    }
+
+    #[test]
+    fn watch_low_power_limits_auto_network_but_keeps_manual_quality() {
+        assert_eq!(network_tier(Quality::Hires, true, true), Quality::Exhigh);
+        assert_eq!(network_tier(Quality::Lossless, false, true), Quality::Lossless);
+        assert_eq!(network_tier(Quality::Hires, true, false), Quality::Hires);
+        assert!(open_budget(true) * 2 + Duration::from_millis(1900) < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn watch_open_deadline_is_scoped_to_the_current_request() {
+        let now = Instant::now();
+        let mut playback = Playback { opening: Some((3, now)), ..Playback::default() };
+        let late = now + Duration::from_secs(20);
+        assert!(!playback.opening_expired(3, late - Duration::from_millis(1)));
+        assert!(!playback.opening_expired(4, late));
+        assert!(playback.opening_expired(3, late));
+        playback.cancel_active();
+        assert!(!playback.opening_expired(3, late));
     }
 
     #[tokio::test]

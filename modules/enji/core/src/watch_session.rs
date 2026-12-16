@@ -23,12 +23,37 @@ impl Event {
     }
 }
 
+// An interruption can end slightly before currentRoute becomes readable.
+// Probe once on the existing audio thread, never poll a paused watch.
+#[derive(Default)]
+pub(crate) struct RouteCheck(Option<Instant>);
+
+impl RouteCheck {
+    pub fn wait(&self) -> Option<Duration> {
+        self.0.map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn update(&mut self, now: Instant, paused: bool, events: &[Event]) -> bool {
+        if !paused {
+            self.0 = None;
+        } else if let Some(last) = events.last() {
+            self.0 = matches!(last, Event::Ended { should_resume: true } | Event::RouteChanged)
+                .then_some(now + Duration::from_millis(600));
+        } else if self.0.is_some_and(|at| now >= at) {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// One permission per playing track. Changing tracks or manually pausing
 /// cancels it. A headset reconnect alone cannot override an interruption.
 #[derive(Default)]
 pub(crate) struct Recovery {
     token: Option<u64>,
     interrupted: bool,
+    remote_paused: bool,
     detached: Option<Instant>,
 }
 
@@ -37,8 +62,24 @@ impl Recovery {
         *self = Self::default();
     }
 
-    pub fn waiting_for_end(&self) -> bool {
-        self.interrupted
+    // Remote Pause and Began may arrive in either order. Preserve the
+    // interruption boundary, but require an explicit Play after any Pause.
+    pub fn remote_pause(&mut self, token: u64) {
+        let interrupted = self.token == Some(token) && self.interrupted;
+        *self = Self {
+            token: Some(token),
+            interrupted,
+            remote_paused: true,
+            detached: None,
+        };
+    }
+
+    pub fn defer_play(&mut self, token: u64) -> bool {
+        if self.token != Some(token) || !self.interrupted {
+            return false;
+        }
+        self.remote_paused = false;
+        true
     }
 
     pub fn observe(
@@ -91,7 +132,7 @@ impl Recovery {
                 }
             }
         }
-        // No timers while paused. Check the age when watchOS reports a route.
+        // Check the age on a route event, without a recurring timer.
         if !self.interrupted
             && self
                 .detached
@@ -99,7 +140,7 @@ impl Recovery {
         {
             self.cancel();
         }
-        if offered && self.token.is_some() && !self.interrupted && same_headphones {
+        if offered && self.token.is_some() && !self.interrupted && !self.remote_paused && same_headphones {
             self.cancel();
             return true;
         }
@@ -179,7 +220,7 @@ mod tests {
         let mut r = Recovery::default();
         assert!(!r.observe(1, false, &[Began, ALLOW], true, now));
         assert!(!r.observe(1, true, &[Began], true, now));
-        assert!(r.waiting_for_end());
+        assert!(r.interrupted);
         assert!(r.observe(1, false, &[ALLOW], true, now));
         assert!(!r.observe(1, false, &[ALLOW, RouteChanged], true, now));
         let events = SessionEvents::default();
@@ -188,6 +229,59 @@ mod tests {
         assert!(events.pause_pending());
         assert!(r.observe(2, true, &events.take(), true, now));
         assert!(!events.pause_pending());
+    }
+
+    #[test]
+    fn watch_late_route_recheck_is_once_and_cancelled_by_another_pause() {
+        let mut check = RouteCheck::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert!(!check.update(now, true, &[ALLOW]));
+        assert!(check.wait().is_some());
+        assert!(check.update(later, true, &[]));
+        assert!(!check.update(later, true, &[]));
+        assert!(check.wait().is_none());
+        for veto in [Began, Detached, Reset, DENY] {
+            assert!(!check.update(now, true, &[RouteChanged, veto]));
+            assert!(!check.update(later, true, &[]));
+        }
+        assert!(!check.update(now, true, &[ALLOW]));
+        assert!(!check.update(later, false, &[]));
+        assert!(check.wait().is_none());
+    }
+
+    #[test]
+    fn watch_single_ear_play_waits_for_focus_in_either_event_order() {
+        let now = Instant::now();
+        for pause_first in [false, true] {
+            let mut r = Recovery::default();
+            if pause_first { r.remote_pause(7); }
+            assert!(!r.observe(7, !pause_first, &[Began], true, now));
+            if !pause_first { r.remote_pause(7); }
+            assert!(!r.defer_play(6));
+            assert!(r.defer_play(7));
+            assert!(!r.observe(7, false, &[RouteChanged], true, now));
+            assert!(!r.observe(7, false, &[ALLOW], false, now));
+            assert!(r.observe(7, false, &[RouteChanged], true, now));
+            assert!(!r.observe(7, false, &[RouteChanged], true, now));
+        }
+    }
+
+    #[test]
+    fn watch_remote_pause_needs_play_and_a_denial_cancels_it() {
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        r.remote_pause(7);
+        assert!(!r.observe(7, false, &[Began, ALLOW, RouteChanged], true, now));
+        assert!(!r.defer_play(7));
+        assert!(!r.observe(7, false, &[Began], true, now));
+        assert!(r.defer_play(7));
+        assert!(!r.observe(7, false, &[DENY, RouteChanged], true, now));
+        assert!(!r.observe(7, false, &[ALLOW], true, now));
+        assert!(!r.observe(7, true, &[Began], true, now));
+        assert!(r.defer_play(7));
+        r.remote_pause(7);
+        assert!(!r.observe(7, false, &[ALLOW], true, now));
     }
 
     #[test]

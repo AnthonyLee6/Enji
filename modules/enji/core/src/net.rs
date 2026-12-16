@@ -1838,6 +1838,9 @@ impl Worker {
             #[cfg(target_os = "watchos")]
             Job::WatchRemote(command) => {
                 use bern::now_playing::Command;
+                // AudioChanged and headset commands have different senders.
+                // Consume a published interruption before interpreting Play.
+                if command == Command::Play { self.tick(); }
                 match command {
                     Command::Play => crate::watch_health::HEALTH.remote(true),
                     Command::Pause => crate::watch_health::HEALTH.remote(false),
@@ -3609,6 +3612,10 @@ impl Worker {
                     stream.cancel();
                     return;
                 }
+                #[cfg(target_os = "watchos")]
+                if let Some((_, since)) = self.watch.opening.take() {
+                    crate::watch_health::HEALTH.source_ready(since.elapsed());
+                }
                 self.failures = 0;
                 self.paused = false;
                 // Remember which cached file is playing so eviction and the
@@ -3672,6 +3679,10 @@ impl Worker {
             Job::Failed { token, message } => {
                 if token != self.token {
                     return;
+                }
+                #[cfg(target_os = "watchos")]
+                if self.watch.opening.take().is_some() {
+                    crate::watch_health::HEALTH.source_failed();
                 }
                 self.shared.update(|s| {
                     s.buffering = false;
@@ -7364,7 +7375,7 @@ impl Worker {
             // A remote Pause is also an explicit veto during a system pause.
             // A single-ear removal commonly leaves the output route unchanged.
             if command == Command::Pause || (command == Command::Toggle && !self.paused) {
-                self.watch.recovery.cancel();
+                self.watch.recovery.remote_pause(self.token);
                 if self.paused { return; }
                 if self.stream.is_some() && !self.shared.read(|s| s.buffering) {
                     self.audio.hold();
@@ -7372,7 +7383,7 @@ impl Worker {
                     return;
                 }
             }
-            if matches!(command, Command::Play | Command::Toggle) && self.watch.recovery.waiting_for_end() {
+            if matches!(command, Command::Play | Command::Toggle) && self.watch.recovery.defer_play(self.token) {
                 return;
             }
         }
@@ -7436,13 +7447,24 @@ impl Worker {
         { self.tell_loudness(); }
         #[cfg(target_os = "watchos")]
         if self.watch_session_changed(&status) || self.watch_interrupted(&status) { return; }
+        #[cfg(target_os = "watchos")]
+        if self.watch.opening_expired(self.token, Instant::now()) {
+            crate::watch_health::HEALTH.source_failed();
+            self.stop_loading();
+            self.shared.fail("取歌超时，点播放重试或打开「已缓存」");
+            return;
+        }
         if let Some(message) = status.error && status.error_token.is_none_or(|token| token == self.token) {
             self.shared.fail(message);
         }
         if let Some((token, since)) = self.output_pending {
             if token != self.token || status.external_pause == Some(token) {
                 self.output_pending = None;
-            } else if status.error_token == Some(token) || since.elapsed() >= Duration::from_secs(18) {
+            } else if status.error_token == Some(token)
+                || (since.elapsed() >= Duration::from_secs(18) && !(status.token == Some(token) && status.playing))
+            {
+                #[cfg(target_os = "watchos")]
+                crate::watch_health::HEALTH.output_failed();
                 self.output_pending = None;
                 #[cfg(target_os = "watchos")]
                 self.watch.cancel_active();
@@ -7458,6 +7480,8 @@ impl Worker {
                 self.tell_playback();
                 return;
             } else if status.token == Some(token) && status.playing {
+                #[cfg(target_os = "watchos")]
+                crate::watch_health::HEALTH.output_ready(since.elapsed());
                 self.output_pending = None;
                 self.shared.update(|s| { s.buffering = false; s.playing = true; });
                 self.show_now_playing(Some(status.position));
